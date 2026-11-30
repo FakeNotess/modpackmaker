@@ -12,10 +12,10 @@ A native Windows desktop **Modpack IDE & CLI** for Minecraft modpack creators. B
 - No decisions logged yet.
 
 ## Notes
-- No notes logged yet.
+- Merge: Merge branch 'main' of https://github.com/FakeNotess/modpackmaker
 
 ## Key files
-- No key files logged yet.
+- `//github.com`
 
 ## Open questions
 - None logged yet.
