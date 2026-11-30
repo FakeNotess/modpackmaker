@@ -63,11 +63,10 @@ pub fn export_mrpack(
         if !m.enabled {
             continue;
         }
-        let include = match (side_filter, m.side) {
-            (Side::Client, Side::Server) => false,
-            (Side::Server, Side::Client) => false,
-            _ => true,
-        };
+        let include = !matches!(
+            (side_filter, m.side),
+            (Side::Client, Side::Server) | (Side::Server, Side::Client)
+        );
         if !include {
             continue;
         }
@@ -138,7 +137,7 @@ pub fn export_mrpack(
     let options = SimpleFileOptions::default();
 
     zip.start_file("modrinth.index.json", options)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
     let index_json = serde_json::to_string_pretty(&index)?;
     zip.write_all(index_json.as_bytes())?;
 
@@ -158,7 +157,7 @@ pub fn export_mrpack(
     }
 
     zip.finish()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
 
     Ok(ExportOutcome {
         output_path: output_path.display().to_string(),
@@ -219,11 +218,10 @@ pub fn export_curseforge_zip(
         if !m.enabled {
             continue;
         }
-        let include = match (side_filter, m.side) {
-            (Side::Client, Side::Server) => false,
-            (Side::Server, Side::Client) => false,
-            _ => true,
-        };
+        let include = !matches!(
+            (side_filter, m.side),
+            (Side::Client, Side::Server) | (Side::Server, Side::Client)
+        );
         if !include {
             continue;
         }
@@ -284,13 +282,13 @@ pub fn export_curseforge_zip(
     let options = SimpleFileOptions::default();
 
     zip.start_file("manifest.json", options)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
     zip.write_all(serde_json::to_string_pretty(&cf_manifest)?.as_bytes())?;
 
     let mut override_files = 0usize;
     for (filename, jar_path) in &override_jars {
         zip.start_file(format!("overrides/mods/{filename}"), options)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         zip.write_all(&std::fs::read(jar_path)?)?;
         override_files += 1;
     }
@@ -308,7 +306,7 @@ pub fn export_curseforge_zip(
     }
 
     zip.finish()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        .map_err(std::io::Error::other)?;
 
     Ok(ExportOutcome {
         output_path: output_path.display().to_string(),
@@ -469,7 +467,7 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
                 .replace('\\', "/");
             let zip_path = format!("{prefix}/{rel}");
             zip.start_file(zip_path, options)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
             let bytes = std::fs::read(&path)?;
             zip.write_all(&bytes)?;
             count += 1;

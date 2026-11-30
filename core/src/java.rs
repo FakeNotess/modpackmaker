@@ -75,7 +75,7 @@ pub fn detect_java_installations() -> Vec<JavaInstallation> {
         }
     }
 
-    found.sort_by(|a, b| b.major_version.cmp(&a.major_version));
+    found.sort_by_key(|a| std::cmp::Reverse(a.major_version));
     found
 }
 

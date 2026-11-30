@@ -14,7 +14,7 @@ use modpack_core::sync::{
     update_all_mods,
 };
 use modpack_core::workspace::detect_launcher_instances;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "modpack", version, about = "Modpack Studio IDE & CLI")]
@@ -148,7 +148,7 @@ async fn main() {
     }
 }
 
-async fn run(command: Commands, dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Commands::Init { name, mc, loader } => {
             let manifest = init_pack(dir, name, mc, loader)?;

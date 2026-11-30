@@ -172,7 +172,7 @@ pub async fn unified_search(
     if let Some(cf_hits) = cf_res {
         combined.extend(cf_hits);
     }
-    combined.sort_by(|a, b| b.downloads.cmp(&a.downloads));
+    combined.sort_by_key(|a| std::cmp::Reverse(a.downloads));
     Ok(combined)
 }
 

@@ -270,7 +270,7 @@ pub fn list_snapshots(workspace_dir: &Path) -> Result<Vec<SnapshotInfo>> {
             }
         }
     }
-    items.sort_by(|a, b| b.created_at_epoch.cmp(&a.created_at_epoch));
+    items.sort_by_key(|a| std::cmp::Reverse(a.created_at_epoch));
     Ok(items)
 }
 
