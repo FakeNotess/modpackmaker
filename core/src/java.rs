@@ -6,6 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn managed_runtimes_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("modpack-studio")
+        .join("runtimes")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaInstallation {
     pub path: String,
@@ -37,6 +50,25 @@ pub fn detect_java_installations() -> Vec<JavaInstallation> {
 
     // Standard `java` on PATH
     candidates.push(PathBuf::from(bin));
+
+    // Scan Modpack Studio managed runtimes (%LOCALAPPDATA%\modpack-studio\runtimes)
+    let managed_root = managed_runtimes_dir();
+    if let Ok(entries) = std::fs::read_dir(&managed_root) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let direct = dir.join("bin").join(bin);
+            if direct.is_file() {
+                candidates.push(direct);
+            } else if let Ok(sub_entries) = std::fs::read_dir(&dir) {
+                for sub in sub_entries.flatten() {
+                    let nested = sub.path().join("bin").join(bin);
+                    if nested.is_file() {
+                        candidates.push(nested);
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -80,7 +112,11 @@ pub fn detect_java_installations() -> Vec<JavaInstallation> {
 }
 
 fn probe_java_version(java_bin: &Path) -> Option<String> {
-    let out = Command::new(java_bin).arg("-version").output().ok()?;
+    let mut cmd = Command::new(java_bin);
+    cmd.arg("-version");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stderr),
@@ -133,14 +169,16 @@ pub fn run_server_smoke_test(
     }
 
     let start = Instant::now();
-    let mut child = Command::new(&java)
-        .args(["-Xmx2G", "-jar"])
+    let mut cmd = Command::new(&java);
+    cmd.args(["-Xmx2G", "-jar"])
         .arg(server_jar)
         .arg("nogui")
         .current_dir(workspace_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
 
     let stdout = child.stdout.take();
     let mut passed = false;
@@ -176,6 +214,99 @@ pub fn run_server_smoke_test(
         exit_code: status.and_then(|s| s.code()),
         reason,
         diagnostics,
+    })
+}
+
+/// Download and extract an official Eclipse Adoptium Temurin JDK (8, 17, or 21)
+/// into Modpack Studio's managed runtimes directory.
+pub async fn download_java_runtime(major_version: u32) -> Result<JavaInstallation> {
+    if !matches!(major_version, 8 | 17 | 21) {
+        return Err(CoreError::Other(format!(
+            "Unsupported Java major version {major_version}. Supported: 8, 17, 21."
+        )));
+    }
+
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x64"
+    };
+
+    let url = format!(
+        "https://api.adoptium.net/v3/binary/latest/{major_version}/ga/{os}/{arch}/jdk/hotspot/normal/eclipse"
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("ModpackStudio/0.1.0")
+        .build()?;
+    let resp = client.get(&url).send().await?.error_for_status()?;
+    let bytes = resp.bytes().await?;
+
+    let target_dir = managed_runtimes_dir().join(format!("temurin-{major_version}"));
+    if target_dir.exists() {
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+    std::fs::create_dir_all(&target_dir)?;
+
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| CoreError::Other(format!("Failed to read Adoptium archive: {e}")))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::Other(format!("Zip entry error: {e}")))?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = target_dir.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+        }
+    }
+
+    let bin = if cfg!(target_os = "windows") {
+        "java.exe"
+    } else {
+        "java"
+    };
+    let mut found_bin: Option<PathBuf> = None;
+    let direct = target_dir.join("bin").join(bin);
+    if direct.is_file() {
+        found_bin = Some(direct);
+    } else if let Ok(entries) = std::fs::read_dir(&target_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("bin").join(bin);
+            if candidate.is_file() {
+                found_bin = Some(candidate);
+                break;
+            }
+        }
+    }
+
+    let java_path = found_bin.ok_or_else(|| {
+        CoreError::Other("Extracted archive did not contain bin/java executable.".to_string())
+    })?;
+    let version = probe_java_version(&java_path).unwrap_or_else(|| format!("{major_version}.0.0"));
+    let parsed_major = parse_major_version(&version).or(Some(major_version));
+
+    Ok(JavaInstallation {
+        path: java_path.display().to_string(),
+        version,
+        major_version: parsed_major,
     })
 }
 

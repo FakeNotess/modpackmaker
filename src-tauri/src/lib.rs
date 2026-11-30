@@ -1,4 +1,8 @@
 use modpack_core::adopt::{adopt_workspace, AdoptOutcome};
+use modpack_core::balance::{
+    run_headless_gear_dump, scan_balance_audit, write_damage_type_unification,
+    write_gear_balance_patch, write_kubejs_gear_dumper, BalanceAuditReport, HeadlessDumpResult,
+};
 use modpack_core::bisect::{bisect_mods, BisectResult};
 use modpack_core::cache_db::{CacheIndex, CacheStats};
 use modpack_core::config_editor::{
@@ -14,11 +18,15 @@ use modpack_core::export::{
 use modpack_core::git::{git_commit_all, git_init_modpack, git_status, GitStatusInfo};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
 use modpack_core::java::{
-    detect_java_installations, run_server_smoke_test, JavaInstallation, SmokeTestResult,
+    detect_java_installations, download_java_runtime, run_server_smoke_test, JavaInstallation,
+    SmokeTestResult,
 };
 use modpack_core::logs::{list_log_files, read_log_file, LogFileInfo, ParsedLog};
 use modpack_core::manifest::{init_pack, PackLock, PackManifest};
-use modpack_core::migrate::{check_migration, MigrationReport};
+use modpack_core::migrate::{
+    check_migration, execute_migration, MigrationExecutionResult, MigrationOptions,
+    MigrationReport,
+};
 use modpack_core::model::{ModLoader, Project, ProjectVersion, Side};
 use modpack_core::modrinth::ModrinthClient;
 use modpack_core::search::{search_workspace_text, TextMatch};
@@ -42,6 +50,12 @@ use modpack_core::AppInfo;
 use serde::Serialize;
 use std::path::PathBuf;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Serialize)]
 pub struct WorkspaceSnapshot {
     pub path: String,
@@ -63,8 +77,10 @@ fn list_detected_instances() -> Vec<DetectedInstance> {
 }
 
 #[tauri::command]
-fn scan_launcher_locations() -> LauncherScanResult {
-    scan_launchers()
+async fn scan_launcher_locations() -> Result<LauncherScanResult, String> {
+    tauri::async_runtime::spawn_blocking(scan_launchers)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -107,24 +123,28 @@ async fn sync_workspace_cmd(path: String) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn open_workspace(path: String) -> Result<WorkspaceSnapshot, String> {
-    let dir = PathBuf::from(&path);
-    let tree = list_workspace_tree(&dir, 3).map_err(|e| e.to_string())?;
-    let manifest = PackManifest::load(&dir).ok();
-    let lock = manifest
-        .as_ref()
-        .and_then(|m| PackLock::load_or_empty(&dir, &m.mc_version, m.loader).ok());
-    let snapshots = list_snapshots(&dir).unwrap_or_default();
-    let diagnostics = diagnose_workspace(&dir);
+async fn open_workspace(path: String) -> Result<WorkspaceSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(&path);
+        let tree = list_workspace_tree(&dir, 3).map_err(|e| e.to_string())?;
+        let manifest = PackManifest::load(&dir).ok();
+        let lock = manifest
+            .as_ref()
+            .and_then(|m| PackLock::load_or_empty(&dir, &m.mc_version, m.loader).ok());
+        let snapshots = list_snapshots(&dir).unwrap_or_default();
+        let diagnostics = diagnose_workspace(&dir);
 
-    Ok(WorkspaceSnapshot {
-        path,
-        manifest,
-        lock,
-        tree,
-        snapshots,
-        diagnostics,
+        Ok(WorkspaceSnapshot {
+            path,
+            manifest,
+            lock,
+            tree,
+            snapshots,
+            diagnostics,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -241,8 +261,17 @@ async fn add_curseforge_mod_cmd(
 }
 
 #[tauri::command]
-fn detect_java_cmd() -> Vec<JavaInstallation> {
-    detect_java_installations()
+async fn detect_java_cmd() -> Result<Vec<JavaInstallation>, String> {
+    tauri::async_runtime::spawn_blocking(detect_java_installations)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_java_runtime_cmd(major_version: u32) -> Result<JavaInstallation, String> {
+    download_java_runtime(major_version)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -370,6 +399,54 @@ async fn check_migration_cmd(
 }
 
 #[tauri::command]
+async fn execute_migration_cmd(
+    source_path: String,
+    target_path: String,
+    new_pack_name: Option<String>,
+    target_mc: String,
+    target_loader: ModLoader,
+    options: MigrationOptions,
+) -> Result<MigrationExecutionResult, String> {
+    execute_migration(
+        &PathBuf::from(source_path),
+        &PathBuf::from(target_path),
+        new_pack_name,
+        &target_mc,
+        target_loader,
+        options,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_pack_manifest_cmd(
+    path: String,
+    name: String,
+    version: String,
+    author: String,
+    description: String,
+    mc_version: String,
+    loader: ModLoader,
+    loader_version: Option<String>,
+) -> Result<PackManifest, String> {
+    let dir = PathBuf::from(&path);
+    let mut manifest = PackManifest::load(&dir).map_err(|e| e.to_string())?;
+    manifest.name = name.trim().to_string();
+    manifest.version = version.trim().to_string();
+    manifest.author = author.trim().to_string();
+    manifest.description = description.trim().to_string();
+    manifest.mc_version = mc_version.trim().to_string();
+    manifest.loader = loader;
+    manifest.loader_version = loader_version
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    manifest.save(&dir).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+#[tauri::command]
 fn generate_modlist_cmd(path: String) -> Result<String, String> {
     generate_modlist_markdown(&PathBuf::from(path)).map_err(|e| e.to_string())
 }
@@ -390,8 +467,10 @@ fn set_mod_meta_cmd(
 }
 
 #[tauri::command]
-fn git_status_cmd(path: String) -> GitStatusInfo {
-    git_status(&PathBuf::from(path))
+async fn git_status_cmd(path: String) -> Result<GitStatusInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || git_status(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -405,8 +484,12 @@ fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn scan_studio_assets_cmd(path: String) -> Result<StudioAssetsSummary, String> {
-    scan_studio_assets(&PathBuf::from(path)).map_err(|e| e.to_string())
+async fn scan_studio_assets_cmd(path: String) -> Result<StudioAssetsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_studio_assets(&PathBuf::from(path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -609,6 +692,7 @@ fn open_file_in_app(
         {
             std::process::Command::new("cmd")
                 .args(["/C", "start", "", &full_path.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
@@ -679,6 +763,7 @@ async fn run_workspace_command(path: String, command: String) -> Result<CommandO
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &effective_cmd])
             .current_dir(&dir)
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| e.to_string())?;
 
@@ -720,6 +805,76 @@ fn resolve_modpack_cli_command(cmd: &str) -> String {
     cmd.to_string()
 }
 
+#[tauri::command]
+async fn scan_balance_audit_cmd(path: String) -> Result<BalanceAuditReport, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_balance_audit(&PathBuf::from(&path)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_headless_gear_dump_cmd(
+    path: String,
+    server_jar: String,
+    java_bin: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<HeadlessDumpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_headless_gear_dump(
+            &PathBuf::from(path),
+            &PathBuf::from(server_jar),
+            java_bin.as_deref(),
+            timeout_secs.unwrap_or(180),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn write_kubejs_gear_dumper_cmd(path: String) -> Result<String, String> {
+    write_kubejs_gear_dumper(&PathBuf::from(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_damage_type_unification_cmd(
+    path: String,
+    family: String,
+    damage_type_ids: Vec<String>,
+    include_kubejs_hook: bool,
+) -> Result<Vec<String>, String> {
+    write_damage_type_unification(
+        &PathBuf::from(&path),
+        &family,
+        &damage_type_ids,
+        include_kubejs_hook,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_gear_balance_patch_cmd(
+    path: String,
+    item_id: String,
+    attack_damage: Option<f64>,
+    attack_speed: Option<f64>,
+    armor: Option<f64>,
+    toughness: Option<f64>,
+    durability: Option<u32>,
+) -> Result<String, String> {
+    write_gear_balance_patch(
+        &PathBuf::from(&path),
+        &item_id,
+        attack_damage,
+        attack_speed,
+        armor,
+        toughness,
+        durability,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -745,6 +900,7 @@ pub fn run() {
             export_curseforge_zip_cmd,
             add_curseforge_mod_cmd,
             detect_java_cmd,
+            download_java_runtime_cmd,
             prune_orphans_cmd,
             export_server_pack_cmd,
             diff_snapshot_files_cmd,
@@ -759,6 +915,8 @@ pub fn run() {
             add_mod_pinned_cmd,
             import_modpack_cmd,
             check_migration_cmd,
+            execute_migration_cmd,
+            update_pack_manifest_cmd,
             generate_modlist_cmd,
             generate_changelog_cmd,
             set_mod_meta_cmd,
@@ -766,6 +924,11 @@ pub fn run() {
             git_init_cmd,
             git_commit_cmd,
             scan_studio_assets_cmd,
+            scan_balance_audit_cmd,
+            run_headless_gear_dump_cmd,
+            write_kubejs_gear_dumper_cmd,
+            write_damage_type_unification_cmd,
+            write_gear_balance_patch_cmd,
             run_smoke_test_cmd,
             run_bisect_cmd,
             create_snapshot_cmd,

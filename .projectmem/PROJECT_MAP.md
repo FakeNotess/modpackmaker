@@ -2,6 +2,9 @@
 
 Status: auto-detected from project manifests (an AI session may refine this).
 
+## Project purpose
+A native Windows desktop **Modpack IDE & CLI** for Minecraft modpack creators. Built with Rust, Tauri v2, React, TypeScript, and CodeMirror 6.
+
 ## Stack
 - Tags: javascript, react, rust, tailwind, typescript
 - Frameworks: react

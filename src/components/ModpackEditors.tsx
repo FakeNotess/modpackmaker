@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import CodeMirror from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
@@ -14,11 +14,13 @@ import {
   RefreshCw,
   Save,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { ConfigEditor, ExternalEditor } from "./ConfigEditor";
 
-export type StudioGroup = "scripting" | "ui_menus" | "ftb" | "odyssey" | "guides";
+export type StudioGroup = "configs" | "scripting" | "ui_menus" | "ftb" | "odyssey" | "guides";
 export type StudioSubEditor =
   | "kubejs"
   | "other_scripting"
@@ -56,16 +58,18 @@ interface ModpackEditorsProps {
   initialGroup?: StudioGroup;
   initialSub?: StudioSubEditor;
   editorFontSize?: number;
+  externalEditors?: ExternalEditor[];
   onStatus: (msg: string) => void;
   onClose?: () => void;
 }
 
-export function ModpackEditors({
+export const ModpackEditors = memo(function ModpackEditors({
   workspacePath,
   defaultMode,
-  initialGroup = "scripting",
+  initialGroup = "configs",
   initialSub = "kubejs",
   editorFontSize = 12,
+  externalEditors = [],
   onStatus,
   onClose,
 }: ModpackEditorsProps) {
@@ -623,6 +627,7 @@ export function ModpackEditors({
         <div className="flex flex-wrap items-center gap-2">
           {(
             [
+              ["configs", "Config Editor", SlidersHorizontal],
               ["scripting", "Scripting & Recipes", Code2],
               ["ui_menus", "UI & Menus", Layout],
               ["ftb", "FTB Suite", Shield],
@@ -685,6 +690,7 @@ export function ModpackEditors({
       </div>
 
       {/* Sub-Editor Pill Bar */}
+      {group !== "configs" && (
       <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           {group === "scripting" && (
@@ -728,9 +734,18 @@ export function ModpackEditors({
           <span>Rescan</span>
         </button>
       </div>
+      )}
 
-      {/* BODY: EASY BUILDER vs ADVANCED CODE EDITOR */}
-      {mode === "easy" ? (
+      {/* BODY: CONFIG EDITOR OR EASY BUILDER vs ADVANCED CODE EDITOR */}
+      {group === "configs" ? (
+        <div className="flex-1 flex flex-col min-h-0 p-5 overflow-hidden">
+          <ConfigEditor
+            workspacePath={workspacePath}
+            editors={externalEditors}
+            onStatus={onStatus}
+          />
+        </div>
+      ) : mode === "easy" ? (
         <div className="flex-1 overflow-auto p-6">
           {/* 1. KUBEJS EASY SUB-EDITOR */}
           {sub === "kubejs" && (
@@ -1562,7 +1577,7 @@ export function ModpackEditors({
       )}
     </div>
   );
-}
+});
 
 function SubPill({
   active,

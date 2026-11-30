@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod balance;
 pub mod bisect;
 pub mod cache_db;
 pub mod config_editor;

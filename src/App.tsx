@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import CodeMirror from "@uiw/react-codemirror";
@@ -33,6 +33,7 @@ import {
   Package,
   PlusCircle,
   RefreshCw,
+  Scale,
   Search,
   Settings,
   SlidersHorizontal,
@@ -42,7 +43,10 @@ import {
   Wrench,
 } from "lucide-react";
 import { ConfigEditor, ExternalEditor } from "./components/ConfigEditor";
+import { BalanceWorkbench } from "./components/BalanceWorkbench";
 import { BottomPanel, BottomTab, DiagnosticItem } from "./components/BottomPanel";
+import { MigrationAssistant } from "./components/MigrationAssistant";
+import { PackSettingsPage } from "./components/PackSettingsPage";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
   ContextMenu,
@@ -81,7 +85,7 @@ const KUBEJS_SNIPPETS: [string, string][] = [
 
 type ViewMode = "easy" | "ide";
 type StudioTheme = "workbench" | "paper" | "moss";
-type EasyTab = "mods" | "browse" | "configs" | "studio" | "backups" | "export";
+type EasyTab = "mods" | "studio" | "balance" | "backups" | "export" | "settings";
 type IdeTab = "explorer" | "find" | "search" | "mods" | "graph" | "git" | "snapshots" | "tools";
 type ContentType = "mod" | "shader" | "resourcepack" | "datapack";
 type ModLoader = "fabric" | "neoforge" | "forge" | "quilt";
@@ -118,21 +122,6 @@ interface TextMatch {
   relative_path: string;
   line_number: number;
   line_text: string;
-}
-
-interface MigrationReport {
-  from_mc: string;
-  from_loader: ModLoader;
-  target_mc: string;
-  target_loader: ModLoader;
-  compatible_count: number;
-  missing_count: number;
-  mods: {
-    name: string;
-    slug: string;
-    compatible: boolean;
-    target_version: string | null;
-  }[];
 }
 
 interface LauncherLocation {
@@ -278,7 +267,10 @@ function App() {
       : "workbench";
   });
   const [easyTab, setEasyTab] = useState<EasyTab>("mods");
+  const [contentSubTab, setContentSubTab] = useState<"installed" | "add">("installed");
+  const [settingsTab, setSettingsTab] = useState<"general" | "java">("general");
   const [ideTab, setIdeTab] = useState<IdeTab>("explorer");
+  const lastFocusRefreshRef = useRef<number>(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = studioTheme;
@@ -306,9 +298,6 @@ function App() {
   const [detailsProject, setDetailsProject] = useState<Project | null>(null);
   const [globalFindQuery, setGlobalFindQuery] = useState("");
   const [globalFindHits, setGlobalFindHits] = useState<TextMatch[]>([]);
-  const [migrateMc, setMigrateMc] = useState("1.21.4");
-  const [migrateLoader, setMigrateLoader] = useState<ModLoader>("fabric");
-  const [migrationReport, setMigrationReport] = useState<MigrationReport | null>(null);
   const [backupLabel, setBackupLabel] = useState("");
 
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -340,7 +329,10 @@ function App() {
   ]);
   const [javaRuntimes, setJavaRuntimes] = useState<JavaInstallation[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
-  const [centerCanvas, setCenterCanvas] = useState<"editor" | "graph" | "diff" | "configs" | "studio">("editor");
+  const [centerCanvas, setCenterCanvas] = useState<
+    "editor" | "graph" | "diff" | "configs" | "studio" | "balance"
+  >("editor");
+  const [balanceTab, setBalanceTab] = useState<"gear" | "damage">("gear");
   const [studioTarget, setStudioTarget] = useState<{
     group: StudioGroup;
     sub: StudioSubEditor;
@@ -493,10 +485,13 @@ function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Auto-refresh workspace metadata when returning focus after external edits
+  // Auto-refresh workspace metadata when returning focus (throttled to avoid UI stutter)
   useEffect(() => {
     function onFocus() {
       if (!workspace) return;
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 10_000) return;
+      lastFocusRefreshRef.current = now;
       invoke<WorkspaceSnapshot>("open_workspace", { path: workspace.path })
         .then((snap) => setWorkspace(snap))
         .catch(() => {});
@@ -732,23 +727,6 @@ function App() {
       );
     } catch (err) {
       pushToast("error", `Import failed: ${err}`);
-    } finally {
-      setBusyMsg(null);
-    }
-  }
-
-  async function handleCheckMigration() {
-    if (!workspace) return;
-    setBusyMsg(`Checking compatibility for MC ${migrateMc} (${migrateLoader})...`);
-    try {
-      const rep = await invoke<MigrationReport>("check_migration_cmd", {
-        path: workspace.path,
-        targetMc: migrateMc,
-        targetLoader: migrateLoader,
-      });
-      setMigrationReport(rep);
-    } catch (err) {
-      pushToast("error", `Migration check failed: ${err}`);
     } finally {
       setBusyMsg(null);
     }
@@ -1616,8 +1594,9 @@ function App() {
   const activeTab =
     openTabs.find((t) => t.relativePath === activeTabPath) ?? null;
 
+  const deferredInstanceFilter = useDeferredValue(instanceFilter);
   const filteredInstances = useMemo(() => {
-    const q = instanceFilter.trim().toLowerCase();
+    const q = deferredInstanceFilter.trim().toLowerCase();
     return scanResult.instances.filter((inst) => {
       if (launcherFilter !== "all" && inst.launcher !== launcherFilter) {
         return false;
@@ -1629,7 +1608,7 @@ function App() {
         (inst.mc_version ?? "").toLowerCase().includes(q)
       );
     });
-  }, [scanResult.instances, launcherFilter, instanceFilter]);
+  }, [scanResult.instances, launcherFilter, deferredInstanceFilter]);
 
   const installedIds = useMemo(() => {
     const set = new Set<string>();
@@ -1648,8 +1627,9 @@ function App() {
     return map;
   }, [workspace?.lock?.locked_mods]);
 
+  const deferredModFilter = useDeferredValue(modFilter);
   const filteredMods = useMemo(() => {
-    const q = modFilter.trim().toLowerCase();
+    const q = deferredModFilter.trim().toLowerCase();
     return (workspace?.manifest?.mods ?? []).filter((m) => {
       if (modStatusFilter === "enabled" && !m.enabled) return false;
       if (modStatusFilter === "disabled" && m.enabled) return false;
@@ -1658,7 +1638,7 @@ function App() {
         m.name.toLowerCase().includes(q) || m.slug.toLowerCase().includes(q)
       );
     });
-  }, [workspace?.manifest?.mods, modFilter, modStatusFilter]);
+  }, [workspace?.manifest?.mods, deferredModFilter, modStatusFilter]);
 
   const untrackedWarnings = useMemo(
     () =>
@@ -1752,13 +1732,32 @@ function App() {
         {
           id: "open-configs",
           category: "Editor",
-          label: "Open Easy Config Editor",
+          label: "Open Config Editor (in Modpack Editors)",
           run: () => {
+            setStudioTarget({ group: "configs", sub: "kubejs" });
             if (viewMode === "ide") {
-              setCenterCanvas("configs");
+              setCenterCanvas("studio");
             } else {
-              setEasyTab("configs");
+              setEasyTab("studio");
             }
+          },
+        },
+        {
+          id: "open-pack-settings",
+          category: "Workspace",
+          label: "Open Modpack Settings (pack.toml)",
+          run: () => {
+            setViewMode("easy");
+            setEasyTab("settings");
+          },
+        },
+        {
+          id: "open-java-settings",
+          category: "Settings",
+          label: "Manage & Download Java Runtimes",
+          run: () => {
+            setSettingsTab("java");
+            setSettingsOpen(true);
           },
         },
         {
@@ -1889,6 +1888,26 @@ function App() {
             setStudioTarget({ group: "odyssey", sub: "prometheus" });
             if (viewMode === "ide") setCenterCanvas("studio");
             else setEasyTab("studio");
+          },
+        },
+        {
+          id: "balance-gear",
+          category: "Balance",
+          label: "Balance: Weapons & Armor OP Outliers Audit",
+          run: () => {
+            setBalanceTab("gear");
+            if (viewMode === "ide") setCenterCanvas("balance");
+            else setEasyTab("balance");
+          },
+        },
+        {
+          id: "balance-damage",
+          category: "Balance",
+          label: "Balance: Damage Types & Elemental Unifier",
+          run: () => {
+            setBalanceTab("damage");
+            if (viewMode === "ide") setCenterCanvas("balance");
+            else setEasyTab("balance");
           },
         },
         {
@@ -2493,12 +2512,12 @@ function App() {
               <nav aria-label="Easy Mode Navigation" className="py-2">
                 {(
                   [
-                    ["mods", "Installed Mods", workspace.manifest.mods.length, Package],
-                    ["browse", "Add Content", null, PlusCircle],
-                    ["configs", "Config Editor", null, SlidersHorizontal],
+                    ["mods", "Installed Content", workspace.manifest.mods.length, Package],
                     ["studio", "Modpack Editors", null, Layers],
+                    ["balance", "Balance & Damage", null, Scale],
                     ["backups", "Backups", workspace.snapshots.length, History],
                     ["export", "Export & Tools", null, Download],
+                    ["settings", "Pack Settings", null, SlidersHorizontal],
                   ] as [EasyTab, string, number | null, typeof Package][]
                 ).map(([tab, label, count, Icon]) => (
                   <button
@@ -2557,6 +2576,38 @@ function App() {
           <main className="flex-1 overflow-auto p-6 bg-[var(--bg-well)]">
             {easyTab === "mods" && (
               <div className="max-w-4xl mx-auto space-y-4">
+                {/* Sub-page tabs inside Installed Content */}
+                <div className="flex items-center justify-between border-b border-[var(--border)]">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setContentSubTab("installed")}
+                      className={`px-3.5 py-2 text-xs font-medium border-b-2 inline-flex items-center gap-1.5 transition-colors ${
+                        contentSubTab === "installed"
+                          ? "border-[var(--accent)] text-[var(--ink)]"
+                          : "border-transparent text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      <Package className="w-3.5 h-3.5" />
+                      <span>Installed Mods ({workspace.manifest.mods.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setContentSubTab("add")}
+                      className={`px-3.5 py-2 text-xs font-medium border-b-2 inline-flex items-center gap-1.5 transition-colors ${
+                        contentSubTab === "add"
+                          ? "border-[var(--accent)] text-[var(--ink)]"
+                          : "border-transparent text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                    >
+                      <PlusCircle className="w-3.5 h-3.5" />
+                      <span>Add Content</span>
+                    </button>
+                  </div>
+                </div>
+
+                {contentSubTab === "installed" && (
+                <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold text-[var(--ink)]">
@@ -2584,7 +2635,7 @@ function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setEasyTab("browse")}
+                      onClick={() => setContentSubTab("add")}
                       className="px-3.5 py-1.5 text-xs font-semibold rounded-[3px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
                     >
                       + Add Mods
@@ -2741,7 +2792,7 @@ function App() {
                     {workspace.manifest.mods.length === 0 && (
                       <button
                         type="button"
-                        onClick={() => setEasyTab("browse")}
+                        onClick={() => setContentSubTab("add")}
                         className="px-3.5 py-1.5 text-xs font-medium rounded-[3px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
                       >
                         Browse Mods
@@ -2933,11 +2984,11 @@ function App() {
                     })}
                   </div>
                 )}
-              </div>
-            )}
+                </div>
+                )}
 
-            {easyTab === "browse" && (
-              <div className="max-w-4xl mx-auto space-y-4">
+                {contentSubTab === "add" && (
+              <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base font-semibold text-[var(--ink)]">
@@ -3088,18 +3139,12 @@ function App() {
                   </div>
                 )}
               </div>
-            )}
-
-            {easyTab === "configs" && (
-              <ConfigEditor
-                workspacePath={workspace.path}
-                editors={externalEditors}
-                onStatus={setStatusMsg}
-              />
+                )}
+              </div>
             )}
 
             {easyTab === "studio" && (
-              <div className="h-full -m-7">
+              <div className="h-full -m-6">
                 <ModpackEditors
                   key={`${studioTarget.group}-${studioTarget.sub}`}
                   workspacePath={workspace.path}
@@ -3107,7 +3152,38 @@ function App() {
                   initialGroup={studioTarget.group}
                   initialSub={studioTarget.sub}
                   editorFontSize={settings.editor_font_size}
+                  externalEditors={externalEditors}
                   onStatus={(msg) => pushToast("success", msg)}
+                />
+              </div>
+            )}
+
+            {easyTab === "settings" && (
+              <PackSettingsPage
+                workspacePath={workspace.path}
+                manifest={workspace.manifest}
+                onSaved={() => handleOpenWorkspace(workspace.path)}
+                onSyncMods={handleSyncMods}
+                onPruneOrphans={handlePruneOrphans}
+                onGenerateModlist={handleGenerateModlist}
+                onRevealFolder={() => handleRevealInExplorer(workspace.path)}
+                onNotify={(kind, msg) => pushToast(kind, msg)}
+              />
+            )}
+
+            {easyTab === "balance" && (
+              <div className="h-full -m-6 flex flex-col">
+                <BalanceWorkbench
+                  workspacePath={workspace.path}
+                  initialTab={balanceTab}
+                  javaRuntimes={javaRuntimes}
+                  defaultServerJar={serverJarPath}
+                  onServerJarChange={setServerJarPath}
+                  onOpenFileInIde={(rel) => {
+                    setViewMode("ide");
+                    handleOpenFile(rel);
+                  }}
+                  onNotify={(kind, msg) => pushToast(kind, msg)}
                 />
               </div>
             )}
@@ -3305,83 +3381,17 @@ function App() {
                   </button>
                 </div>
 
-                {/* MC Version Migration Assistant */}
-                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-semibold text-[var(--ink-2)]">
-                        Minecraft Version Migration Assistant
-                      </h3>
-                      <p className="text-xs text-[var(--muted)]">
-                        Check which mods in this pack have builds for a newer MC
-                        version or loader.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 text-xs">
-                      <input
-                        type="text"
-                        aria-label="Target Minecraft version"
-                        value={migrateMc}
-                        onChange={(e) => setMigrateMc(e.target.value)}
-                        className="w-24 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2 py-1 font-mono text-[var(--ink)]"
-                      />
-                      <select
-                        aria-label="Target mod loader"
-                        value={migrateLoader}
-                        onChange={(e) =>
-                          setMigrateLoader(e.target.value as ModLoader)
-                        }
-                        className="bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2 py-1 text-[var(--ink)]"
-                      >
-                        <option value="fabric">Fabric</option>
-                        <option value="neoforge">NeoForge</option>
-                        <option value="forge">Forge</option>
-                        <option value="quilt">Quilt</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={handleCheckMigration}
-                        className="px-3 py-1 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold font-medium"
-                      >
-                        Check
-                      </button>
-                    </div>
-                  </div>
-
-                  {migrationReport && (
-                    <div className="space-y-2 pt-2 border-t border-[var(--border)] text-xs">
-                      <div className="flex items-center gap-3">
-                        <span className="text-[var(--accent)] font-semibold">
-                          ✓ {migrationReport.compatible_count} compatible
-                        </span>
-                        <span className="text-[var(--danger)] font-semibold">
-                          ⚠ {migrationReport.missing_count} missing
-                        </span>
-                      </div>
-                      <div className="max-h-40 overflow-auto space-y-1 font-mono text-[11px]">
-                        {migrationReport.mods.map((m) => (
-                          <div
-                            key={m.slug}
-                            className="flex justify-between px-2 py-1 rounded bg-[var(--bg-well)]"
-                          >
-                            <span
-                              className={
-                                m.compatible
-                                  ? "text-[var(--ink-2)]"
-                                  : "text-[var(--danger)]"
-                              }
-                            >
-                              {m.compatible ? "✓" : "✗"} {m.name}
-                            </span>
-                            <span className="text-[var(--faint)]">
-                              {m.target_version ?? "No matching release"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                {/* Robust Version & Loader Migration Assistant with Automatic Instance Transfer */}
+                <MigrationAssistant
+                  workspacePath={workspace.path}
+                  currentName={workspace.manifest.name}
+                  currentMc={workspace.manifest.mc_version}
+                  currentLoader={workspace.manifest.loader}
+                  onOpenNewWorkspace={(newPath, newName) =>
+                    handleOpenWorkspace(newPath, { name: newName })
+                  }
+                  onNotify={(kind, msg) => pushToast(kind, msg)}
+                />
 
                 {workspace.snapshots.length > 0 && (
                   <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex items-center justify-between text-xs">
@@ -3457,6 +3467,16 @@ function App() {
                         ))}
                       </select>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTab("java");
+                        setSettingsOpen(true);
+                      }}
+                      className="px-2.5 py-1.5 rounded border border-[var(--border-strong)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    >
+                      Manage Java ({javaRuntimes.length})…
+                    </button>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -3479,35 +3499,6 @@ function App() {
                   {testOutput && (
                     <div className="p-2.5 rounded bg-[var(--bg-well)] border border-[var(--border)] font-mono text-xs text-[var(--ink-2)]">
                       {testOutput}
-                    </div>
-                  )}
-                </div>
-
-                {/* Detected Java Runtimes */}
-                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2">
-                  <h3 className="text-sm font-semibold text-[var(--ink-2)]">
-                    Detected Java Runtimes ({javaRuntimes.length})
-                  </h3>
-                  {javaRuntimes.length === 0 ? (
-                    <p className="text-xs text-[var(--faint)]">
-                      No local Java installations found (needed for headless
-                      server smoke tests).
-                    </p>
-                  ) : (
-                    <div className="space-y-1 text-xs">
-                      {javaRuntimes.map((j) => (
-                        <div
-                          key={j.path}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[var(--bg-well)] border border-[var(--border)]"
-                        >
-                          <span className="font-medium text-[var(--accent)]">
-                            Java {j.major_version ?? "?"} ({j.version})
-                          </span>
-                          <span className="text-[var(--faint)] font-mono truncate max-w-sm">
-                            {j.path}
-                          </span>
-                        </div>
-                      ))}
                     </div>
                   )}
                 </div>
@@ -3619,6 +3610,19 @@ function App() {
                 }`}
               >
                 <Layers className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setCenterCanvas("balance")}
+                title="Balance Workbench (Weapons/Armor OP Outliers & Damage Type Unifier)"
+                aria-label="Balance Workbench"
+                className={`w-full h-9 border-l-2 flex items-center justify-center transition-colors ${
+                  centerCanvas === "balance"
+                    ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]"
+                    : "border-transparent text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)]/60"
+                }`}
+              >
+                <Scale className="w-4 h-4" />
               </button>
           </aside>
 
@@ -4219,6 +4223,20 @@ function App() {
                       </div>
                     )}
                   </div>
+
+                  <div className="pt-2 border-t border-[var(--border)]">
+                    <MigrationAssistant
+                      compact
+                      workspacePath={workspace.path}
+                      currentName={workspace.manifest.name}
+                      currentMc={workspace.manifest.mc_version}
+                      currentLoader={workspace.manifest.loader}
+                      onOpenNewWorkspace={(newPath, newName) =>
+                        handleOpenWorkspace(newPath, { name: newName })
+                      }
+                      onNotify={(kind, msg) => pushToast(kind, msg)}
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -4257,8 +4275,19 @@ function App() {
                 initialGroup={studioTarget.group}
                 initialSub={studioTarget.sub}
                 editorFontSize={settings.editor_font_size}
+                externalEditors={externalEditors}
                 onStatus={(msg) => pushToast("success", msg)}
                 onClose={() => setCenterCanvas("editor")}
+              />
+            ) : centerCanvas === "balance" ? (
+              <BalanceWorkbench
+                workspacePath={workspace.path}
+                initialTab={balanceTab}
+                javaRuntimes={javaRuntimes}
+                defaultServerJar={serverJarPath}
+                onServerJarChange={setServerJarPath}
+                onOpenFileInIde={(rel) => handleOpenFile(rel)}
+                onNotify={(kind, msg) => pushToast(kind, msg)}
               />
             ) : centerCanvas === "configs" ? (
               <div className="flex-1 flex flex-col min-h-0 p-6">
@@ -4620,9 +4649,15 @@ function App() {
 
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialTab={settingsTab}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsTab("general");
+        }}
         settings={settings}
         cacheStats={cacheStats}
+        javaRuntimes={javaRuntimes}
+        onJavaRuntimesChanged={setJavaRuntimes}
         onSaved={(next) => {
           setSettings(next);
           pushToast("success", "Settings saved");
@@ -4633,6 +4668,7 @@ function App() {
             .catch(() => {});
           pushToast("info", "Cleared global .jar cache");
         }}
+        onNotify={(kind, msg) => pushToast(kind, msg)}
       />
 
       <ModDetailsDrawer

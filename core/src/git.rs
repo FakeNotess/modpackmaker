@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn git_cmd(workspace_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workspace_dir);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 const MODPACK_GITIGNORE: &str = r#"# Modpack Studio smart .gitignore
 # Track pack.toml, pack.lock, config/, kubejs/, defaultconfigs/, datapacks/
 mods/*.jar
@@ -33,17 +47,15 @@ pub fn git_status(workspace_dir: &Path) -> GitStatusInfo {
         };
     }
 
-    let branch = Command::new("git")
+    let branch = git_cmd(workspace_dir)
         .args(["branch", "--show-current"])
-        .current_dir(workspace_dir)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-    let changes = Command::new("git")
+    let changes = git_cmd(workspace_dir)
         .args(["status", "--short"])
-        .current_dir(workspace_dir)
         .output()
         .ok()
         .map(|o| {
@@ -63,10 +75,7 @@ pub fn git_status(workspace_dir: &Path) -> GitStatusInfo {
 
 /// Initialize a Git repository in `workspace_dir` with a modpack-friendly `.gitignore`.
 pub fn git_init_modpack(workspace_dir: &Path) -> Result<GitStatusInfo> {
-    let out = Command::new("git")
-        .arg("init")
-        .current_dir(workspace_dir)
-        .output()?;
+    let out = git_cmd(workspace_dir).arg("init").output()?;
     if !out.status.success() {
         return Err(CoreError::Other(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -87,19 +96,15 @@ pub fn git_commit_all(workspace_dir: &Path, message: &str) -> Result<String> {
     if msg.is_empty() {
         return Err(CoreError::Other("Commit message cannot be empty.".to_string()));
     }
-    let add = Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(workspace_dir)
-        .output()?;
+    let add = git_cmd(workspace_dir).args(["add", "-A"]).output()?;
     if !add.status.success() {
         return Err(CoreError::Other(
             String::from_utf8_lossy(&add.stderr).trim().to_string(),
         ));
     }
 
-    let commit = Command::new("git")
+    let commit = git_cmd(workspace_dir)
         .args(["commit", "-m", msg])
-        .current_dir(workspace_dir)
         .output()?;
     if !commit.status.success() {
         let err = String::from_utf8_lossy(&commit.stderr).trim().to_string();

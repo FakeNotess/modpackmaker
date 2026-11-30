@@ -14,6 +14,8 @@ pub struct PackManifest {
     pub version: String,
     #[serde(default)]
     pub author: String,
+    #[serde(default)]
+    pub description: String,
     pub mc_version: String,
     pub loader: ModLoader,
     #[serde(default)]
@@ -140,6 +142,7 @@ pub fn init_pack(
         name: name.into(),
         version: default_version(),
         author: String::new(),
+        description: String::new(),
         mc_version: mc_version.clone(),
         loader,
         loader_version: None,
