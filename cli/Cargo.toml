@@ -1,0 +1,13 @@
+[package]
+name = "modpack-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "modpack"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+modpack-core = { path = "../core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

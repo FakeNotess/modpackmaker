@@ -1,0 +1,394 @@
+use clap::{Parser, Subcommand};
+use modpack_core::adopt::adopt_workspace;
+use modpack_core::bisect::bisect_mods;
+use modpack_core::curseforge::unified_search;
+use modpack_core::diagnostics::diagnose_workspace;
+use modpack_core::export::{export_curseforge_zip, export_mrpack, export_server_pack};
+use modpack_core::java::{detect_java_installations, run_server_smoke_test};
+use modpack_core::manifest::{init_pack, PackLock, PackManifest};
+use modpack_core::mcp::run_stdio_server;
+use modpack_core::model::{ModLoader, Side};
+use modpack_core::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
+use modpack_core::sync::{
+    add_curseforge_mod, add_modrinth_mod, prune_orphan_mods, remove_mod, sync_mods_dir, toggle_mod,
+    update_all_mods,
+};
+use modpack_core::workspace::detect_launcher_instances;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "modpack", version, about = "Modpack Studio IDE & CLI")]
+struct Cli {
+    /// Target modpack / launcher instance directory (defaults to current directory)
+    #[arg(short = 'C', long, global = true)]
+    dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new pack.toml + pack.lock in the target directory
+    Init {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        mc: String,
+        #[arg(long)]
+        loader: ModLoader,
+    },
+    /// Scan an existing launcher folder's mods/ and adopt recognized mods into pack.toml
+    Adopt {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        mc: String,
+        #[arg(long)]
+        loader: ModLoader,
+    },
+    /// Search Modrinth (and CurseForge when CURSEFORGE_API_KEY is set)
+    Search {
+        query: String,
+        #[arg(long)]
+        mc: Option<String>,
+        #[arg(long)]
+        loader: Option<ModLoader>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Add a mod (and required dependencies) to the pack and sync to mods/
+    Add {
+        mod_id: String,
+        #[arg(long, default_value = "modrinth")]
+        platform: String,
+        #[arg(long, default_value = "both")]
+        side: Side,
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Remove a mod from pack.toml, pack.lock, and mods/
+    Remove { mod_id: String },
+    /// Update all unpinned Modrinth mods (use --dry-run to preview)
+    Update {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Enable or disable a mod (.jar <-> .jar.disabled)
+    Toggle {
+        mod_id: String,
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Download any missing .jar files from pack.lock into mods/
+    Sync,
+    /// Export the pack as a side-aware .mrpack or CurseForge .zip archive
+    Export {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "mrpack")]
+        format: String,
+        #[arg(long, default_value = "both")]
+        side: Side,
+    },
+    /// Run a headless Minecraft server smoke test to verify startup
+    Test {
+        #[arg(long)]
+        server_jar: PathBuf,
+        #[arg(long)]
+        java: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Automatically binary-search mods/ to isolate which mod causes a server crash
+    Bisect {
+        #[arg(long)]
+        server_jar: PathBuf,
+        #[arg(long)]
+        java: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Remove orphaned dependency libraries no longer required by any enabled mod
+    Prune,
+    /// Start the built-in Model Context Protocol (MCP) stdio server
+    Mcp,
+    /// Manage pre-edit snapshots (create / list)
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+    /// Roll back pack.toml, pack.lock, and mods/ to a saved snapshot ID
+    Rollback { snapshot_id: String },
+    /// Check workspace health and list detected launcher instances
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum SnapshotAction {
+    /// Create a named snapshot
+    Create {
+        #[arg(default_value = "manual")]
+        label: String,
+    },
+    /// List available snapshots
+    List,
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let dir = cli
+        .dir
+        .unwrap_or_else(|| std::env::current_dir().expect("failed to get cwd"));
+
+    if let Err(err) = run(cli.command, &dir).await {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(command: Commands, dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        Commands::Init { name, mc, loader } => {
+            let manifest = init_pack(dir, name, mc, loader)?;
+            println!(
+                "Initialized `{}` (MC {} / {}) in {}",
+                manifest.name,
+                manifest.mc_version,
+                manifest.loader,
+                dir.display()
+            );
+        }
+        Commands::Adopt { name, mc, loader } => {
+            let outcome = adopt_workspace(dir, &name, &mc, loader).await?;
+            println!(
+                "Adopted {} mods into pack.toml ({} unrecognized jars left untouched)",
+                outcome.adopted_count,
+                outcome.unrecognized_files.len()
+            );
+            for f in outcome.unrecognized_files {
+                println!("  ? unrecognized: {f}");
+            }
+        }
+        Commands::Search {
+            query,
+            mc,
+            loader,
+            limit,
+        } => {
+            let hits = unified_search(&query, mc.as_deref(), loader, limit).await?;
+            if hits.is_empty() {
+                println!("No mods found for `{query}`.");
+            } else {
+                for hit in hits {
+                    println!(
+                        "- [{}] {} ({}) [{} downloads]\n  {}",
+                        hit.platform, hit.name, hit.slug, hit.downloads, hit.summary
+                    );
+                }
+            }
+        }
+        Commands::Add {
+            mod_id,
+            platform,
+            side,
+            pin,
+        } => {
+            let _ = create_snapshot(dir, &format!("pre_add_{mod_id}"));
+            let outcome = if platform.eq_ignore_ascii_case("curseforge") {
+                add_curseforge_mod(dir, &mod_id, side).await?
+            } else {
+                add_modrinth_mod(dir, &mod_id, side, pin.as_deref()).await?
+            };
+            for m in &outcome.added {
+                println!("+ Added {} {} ({})", m.name, m.version_number, m.filename);
+            }
+            for s in &outcome.skipped_existing {
+                println!("= Already locked: {s}");
+            }
+        }
+        Commands::Remove { mod_id } => {
+            let _ = create_snapshot(dir, &format!("pre_remove_{mod_id}"));
+            if remove_mod(dir, &mod_id)? {
+                println!("- Removed `{mod_id}`");
+            } else {
+                println!("Mod `{mod_id}` was not in pack.toml");
+            }
+        }
+        Commands::Update { dry_run } => {
+            let items = update_all_mods(dir, dry_run).await?;
+            if items.is_empty() {
+                println!("All mods are up to date.");
+            } else {
+                for item in items {
+                    if item.pinned {
+                        println!("= {} (pinned at {})", item.name, item.from_version);
+                    } else if dry_run {
+                        println!(
+                            "~ {} {} -> {} (dry-run)",
+                            item.name, item.from_version, item.to_version
+                        );
+                    } else {
+                        println!(
+                            "^ Updated {} {} -> {}",
+                            item.name, item.from_version, item.to_version
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Toggle { mod_id, enable } => {
+            if toggle_mod(dir, &mod_id, enable)? {
+                println!(
+                    "Mod `{mod_id}` is now {}",
+                    if enable { "enabled" } else { "disabled" }
+                );
+            } else {
+                println!("Mod `{mod_id}` not found in pack");
+            }
+        }
+        Commands::Sync => {
+            let manifest = PackManifest::load(dir)?;
+            let lock = PackLock::load_or_empty(dir, &manifest.mc_version, manifest.loader)?;
+            let downloaded = sync_mods_dir(dir, &lock).await?;
+            println!(
+                "Synced mods/ ({downloaded} downloaded, {} total)",
+                lock.locked_mods.len()
+            );
+        }
+        Commands::Export {
+            output,
+            format,
+            side,
+        } => {
+            let outcome = if format.eq_ignore_ascii_case("curseforge")
+                || format.eq_ignore_ascii_case("zip")
+            {
+                export_curseforge_zip(dir, &output, side)?
+            } else if format.eq_ignore_ascii_case("server") {
+                export_server_pack(dir, &output)?
+            } else {
+                export_mrpack(dir, &output, side)?
+            };
+            println!(
+                "Exported {} ({} mods, {} override files)",
+                outcome.output_path, outcome.mod_count, outcome.override_files
+            );
+        }
+        Commands::Test {
+            server_jar,
+            java,
+            timeout,
+        } => {
+            let res = run_server_smoke_test(dir, &server_jar, java.as_deref(), timeout)?;
+            println!(
+                "Smoke Test: {} ({}s) — {}",
+                if res.passed { "PASSED" } else { "FAILED" },
+                res.duration_secs,
+                res.reason
+            );
+            for d in res.diagnostics {
+                println!("  [{:?}] ({}) {}", d.severity, d.source, d.message);
+            }
+            if !res.passed {
+                std::process::exit(1);
+            }
+        }
+        Commands::Bisect {
+            server_jar,
+            java,
+            timeout,
+        } => {
+            let res = bisect_mods(dir, &server_jar, java.as_deref(), timeout)?;
+            println!("{} ({} steps)", res.summary, res.steps_taken);
+        }
+        Commands::Prune => {
+            let removed = prune_orphan_mods(dir)?;
+            if removed.is_empty() {
+                println!("No orphaned dependency libraries found.");
+            } else {
+                println!("Pruned {} orphaned library mod(s):", removed.len());
+                for name in removed {
+                    println!("  - {name}");
+                }
+            }
+        }
+        Commands::Mcp => {
+            run_stdio_server(dir).await?;
+        }
+        Commands::Snapshot { action } => match action {
+            SnapshotAction::Create { label } => {
+                let s = create_snapshot(dir, &label)?;
+                println!("Created snapshot {} ({} mods)", s.id, s.mod_count);
+            }
+            SnapshotAction::List => {
+                let items = list_snapshots(dir)?;
+                if items.is_empty() {
+                    println!("No snapshots yet.");
+                } else {
+                    for s in items {
+                        println!("- {} [{}] ({} mods)", s.id, s.label, s.mod_count);
+                    }
+                }
+            }
+        },
+        Commands::Rollback { snapshot_id } => {
+            let s = rollback_snapshot(dir, &snapshot_id).await?;
+            println!("Rolled back to snapshot {} ({} mods)", s.id, s.mod_count);
+        }
+        Commands::Doctor => {
+            let info = modpack_core::app_info();
+            println!("{} v{}", info.name, info.version);
+            println!("Core: {}", info.core_status);
+
+            match PackManifest::load(dir) {
+                Ok(m) => println!(
+                    "Workspace: {} (MC {} / {}, {} mods in pack.toml)",
+                    m.name,
+                    m.mc_version,
+                    m.loader,
+                    m.mods.len()
+                ),
+                Err(_) => println!("Workspace: No pack.toml in {}", dir.display()),
+            }
+
+            let instances = detect_launcher_instances();
+            println!("Detected external launcher instances: {}", instances.len());
+            for inst in instances.iter().take(10) {
+                println!(
+                    "  - [{:?}] {} ({} mods) -> {}",
+                    inst.launcher, inst.name, inst.mod_count, inst.path
+                );
+            }
+
+            let javas = detect_java_installations();
+            println!("Detected Java runtimes: {}", javas.len());
+            for j in javas {
+                println!(
+                    "  - Java {} ({}) -> {}",
+                    j.major_version
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    j.version,
+                    j.path
+                );
+            }
+
+            let diags = diagnose_workspace(dir);
+            if diags.is_empty() {
+                println!("Diagnostics: 0 problems found.");
+            } else {
+                println!("Diagnostics: {} issue(s) found:", diags.len());
+                for d in diags {
+                    println!("  [{:?}] ({}) {}", d.severity, d.source, d.message);
+                    if let Some(s) = d.suggestion {
+                        println!("      -> {s}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

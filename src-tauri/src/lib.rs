@@ -1,0 +1,788 @@
+use modpack_core::adopt::{adopt_workspace, AdoptOutcome};
+use modpack_core::bisect::{bisect_mods, BisectResult};
+use modpack_core::cache_db::{CacheIndex, CacheStats};
+use modpack_core::config_editor::{
+    list_config_files, parse_config_file, save_config_entries, ConfigEntry, ConfigFileInfo,
+    ParsedConfig,
+};
+use modpack_core::curseforge::unified_search;
+use modpack_core::diagnostics::{diagnose_workspace, DiagnosticItem};
+use modpack_core::export::{
+    export_curseforge_zip, export_mrpack, export_server_pack, generate_changelog_markdown,
+    generate_modlist_markdown, ExportOutcome,
+};
+use modpack_core::git::{git_commit_all, git_init_modpack, git_status, GitStatusInfo};
+use modpack_core::import::{import_modpack_archive, ImportOutcome};
+use modpack_core::java::{
+    detect_java_installations, run_server_smoke_test, JavaInstallation, SmokeTestResult,
+};
+use modpack_core::logs::{list_log_files, read_log_file, LogFileInfo, ParsedLog};
+use modpack_core::manifest::{init_pack, PackLock, PackManifest};
+use modpack_core::migrate::{check_migration, MigrationReport};
+use modpack_core::model::{ModLoader, Project, ProjectVersion, Side};
+use modpack_core::modrinth::ModrinthClient;
+use modpack_core::search::{search_workspace_text, TextMatch};
+use modpack_core::settings::{clear_jar_cache, AppSettings};
+use modpack_core::snapshot::{
+    create_snapshot, diff_snapshot, diff_snapshot_files, list_snapshots, rollback_snapshot,
+    FileDiffEntry, SnapshotDiff, SnapshotInfo,
+};
+use modpack_core::studio_editors::{scan_studio_assets, StudioAssetsSummary};
+use modpack_core::sync::{
+    add_curseforge_mod, add_modrinth_mod, install_modrinth_asset, prune_orphan_mods, remove_mod,
+    set_mod_meta, set_mod_pin, set_mod_side, sync_mods_dir, toggle_mod, update_all_mods,
+    AddModOutcome, ModUpdateItem,
+};
+use modpack_core::workspace::{
+    create_workspace_dir, delete_workspace_path, detect_launcher_instances, list_workspace_tree,
+    read_workspace_file, scan_launchers, write_workspace_file, DetectedInstance,
+    LauncherScanResult, WorkspaceNode,
+};
+use modpack_core::AppInfo;
+use serde::Serialize;
+use std::path::PathBuf;
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceSnapshot {
+    pub path: String,
+    pub manifest: Option<PackManifest>,
+    pub lock: Option<PackLock>,
+    pub tree: Vec<WorkspaceNode>,
+    pub snapshots: Vec<SnapshotInfo>,
+    pub diagnostics: Vec<DiagnosticItem>,
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    modpack_core::app_info()
+}
+
+#[tauri::command]
+fn list_detected_instances() -> Vec<DetectedInstance> {
+    detect_launcher_instances()
+}
+
+#[tauri::command]
+fn scan_launcher_locations() -> LauncherScanResult {
+    scan_launchers()
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("Path does not exist: {path}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_workspace_cmd(path: String) -> Result<usize, String> {
+    let dir = PathBuf::from(&path);
+    let manifest = PackManifest::load(&dir).map_err(|e| e.to_string())?;
+    let lock = PackLock::load_or_empty(&dir, &manifest.mc_version, manifest.loader)
+        .map_err(|e| e.to_string())?;
+    sync_mods_dir(&dir, &lock).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_workspace(path: String) -> Result<WorkspaceSnapshot, String> {
+    let dir = PathBuf::from(&path);
+    let tree = list_workspace_tree(&dir, 3).map_err(|e| e.to_string())?;
+    let manifest = PackManifest::load(&dir).ok();
+    let lock = manifest
+        .as_ref()
+        .and_then(|m| PackLock::load_or_empty(&dir, &m.mc_version, m.loader).ok());
+    let snapshots = list_snapshots(&dir).unwrap_or_default();
+    let diagnostics = diagnose_workspace(&dir);
+
+    Ok(WorkspaceSnapshot {
+        path,
+        manifest,
+        lock,
+        tree,
+        snapshots,
+        diagnostics,
+    })
+}
+
+#[tauri::command]
+fn init_workspace(
+    path: String,
+    name: String,
+    mc_version: String,
+    loader: ModLoader,
+) -> Result<PackManifest, String> {
+    init_pack(&PathBuf::from(path), name, mc_version, loader).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn adopt_workspace_cmd(
+    path: String,
+    name: String,
+    mc_version: String,
+    loader: ModLoader,
+) -> Result<AdoptOutcome, String> {
+    adopt_workspace(&PathBuf::from(path), &name, &mc_version, loader)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_mods(
+    query: String,
+    mc_version: Option<String>,
+    loader: Option<ModLoader>,
+) -> Result<Vec<Project>, String> {
+    unified_search(&query, mc_version.as_deref(), loader, 20)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_mod_to_workspace(
+    path: String,
+    mod_id: String,
+    side: Side,
+) -> Result<AddModOutcome, String> {
+    let dir = PathBuf::from(&path);
+    let _ = create_snapshot(&dir, &format!("pre_add_{mod_id}"));
+    add_modrinth_mod(&dir, &mod_id, side, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_mod_from_workspace(path: String, mod_id: String) -> Result<bool, String> {
+    let dir = PathBuf::from(&path);
+    let _ = create_snapshot(&dir, &format!("pre_remove_{mod_id}"));
+    remove_mod(&dir, &mod_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_mod_in_workspace(path: String, mod_id: String, enabled: bool) -> Result<bool, String> {
+    toggle_mod(&PathBuf::from(path), &mod_id, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_mod_pin_cmd(path: String, mod_id: String, pin: Option<String>) -> Result<bool, String> {
+    set_mod_pin(&PathBuf::from(path), &mod_id, pin).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_mod_side_cmd(path: String, mod_id: String, side: Side) -> Result<bool, String> {
+    set_mod_side(&PathBuf::from(path), &mod_id, side).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn diff_snapshot_cmd(path: String, snapshot_id: String) -> Result<SnapshotDiff, String> {
+    diff_snapshot(&PathBuf::from(path), &snapshot_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_mods_cmd(path: String, dry_run: bool) -> Result<Vec<ModUpdateItem>, String> {
+    update_all_mods(&PathBuf::from(path), dry_run)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_mrpack_cmd(
+    path: String,
+    output_path: String,
+    side: Side,
+) -> Result<ExportOutcome, String> {
+    export_mrpack(&PathBuf::from(path), &PathBuf::from(output_path), side)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_curseforge_zip_cmd(
+    path: String,
+    output_path: String,
+    side: Side,
+) -> Result<ExportOutcome, String> {
+    export_curseforge_zip(&PathBuf::from(path), &PathBuf::from(output_path), side)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_curseforge_mod_cmd(
+    path: String,
+    mod_id: String,
+    side: Side,
+) -> Result<AddModOutcome, String> {
+    let dir = PathBuf::from(&path);
+    let _ = create_snapshot(&dir, &format!("pre_add_cf_{mod_id}"));
+    add_curseforge_mod(&dir, &mod_id, side)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn detect_java_cmd() -> Vec<JavaInstallation> {
+    detect_java_installations()
+}
+
+#[tauri::command]
+fn prune_orphans_cmd(path: String) -> Result<Vec<String>, String> {
+    prune_orphan_mods(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_server_pack_cmd(path: String, output_dir: String) -> Result<ExportOutcome, String> {
+    export_server_pack(&PathBuf::from(path), &PathBuf::from(output_dir))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn diff_snapshot_files_cmd(path: String, snapshot_id: String) -> Result<Vec<FileDiffEntry>, String> {
+    diff_snapshot_files(&PathBuf::from(path), &snapshot_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cache_stats_cmd() -> Option<CacheStats> {
+    CacheIndex::open_default().and_then(|idx| idx.stats().ok())
+}
+
+#[tauri::command]
+fn get_settings_cmd() -> AppSettings {
+    AppSettings::load()
+}
+
+#[tauri::command]
+fn save_settings_cmd(settings: AppSettings) -> Result<(), String> {
+    settings.save().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_jar_cache_cmd() -> Result<usize, String> {
+    clear_jar_cache().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_workspace_text_cmd(path: String, query: String) -> Result<Vec<TextMatch>, String> {
+    search_workspace_text(&PathBuf::from(path), &query, 200).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn search_content_cmd(
+    query: String,
+    project_type: String,
+    mc_version: Option<String>,
+    loader: Option<ModLoader>,
+) -> Result<Vec<Project>, String> {
+    if project_type == "mod" {
+        unified_search(&query, mc_version.as_deref(), loader, 20)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        ModrinthClient::new()
+            .search_by_type(&query, &project_type, mc_version.as_deref(), loader, 20)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn install_asset_cmd(
+    path: String,
+    mod_id: String,
+    project_type: String,
+    mc_version: Option<String>,
+) -> Result<String, String> {
+    install_modrinth_asset(
+        &PathBuf::from(path),
+        &mod_id,
+        &project_type,
+        mc_version.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_mod_versions_cmd(
+    mod_id: String,
+    mc_version: Option<String>,
+    loader: Option<ModLoader>,
+) -> Result<Vec<ProjectVersion>, String> {
+    ModrinthClient::new()
+        .get_versions(&mod_id, mc_version.as_deref(), loader)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_mod_pinned_cmd(
+    path: String,
+    mod_id: String,
+    side: Side,
+    version_pin: Option<String>,
+) -> Result<AddModOutcome, String> {
+    let dir = PathBuf::from(&path);
+    let _ = create_snapshot(&dir, &format!("pre_add_{mod_id}"));
+    add_modrinth_mod(&dir, &mod_id, side, version_pin.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_modpack_cmd(
+    archive_path: String,
+    target_dir: String,
+) -> Result<ImportOutcome, String> {
+    import_modpack_archive(&PathBuf::from(archive_path), &PathBuf::from(target_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_migration_cmd(
+    path: String,
+    target_mc: String,
+    target_loader: ModLoader,
+) -> Result<MigrationReport, String> {
+    check_migration(&PathBuf::from(path), &target_mc, target_loader)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn generate_modlist_cmd(path: String) -> Result<String, String> {
+    generate_modlist_markdown(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn generate_changelog_cmd(path: String, snapshot_id: String) -> Result<String, String> {
+    generate_changelog_markdown(&PathBuf::from(path), &snapshot_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_mod_meta_cmd(
+    path: String,
+    mod_id: String,
+    tags: Vec<String>,
+    note: String,
+) -> Result<bool, String> {
+    set_mod_meta(&PathBuf::from(path), &mod_id, tags, note).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_status_cmd(path: String) -> GitStatusInfo {
+    git_status(&PathBuf::from(path))
+}
+
+#[tauri::command]
+fn git_init_cmd(path: String) -> Result<GitStatusInfo, String> {
+    git_init_modpack(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
+    git_commit_all(&PathBuf::from(path), &message).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn scan_studio_assets_cmd(path: String) -> Result<StudioAssetsSummary, String> {
+    scan_studio_assets(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_smoke_test_cmd(
+    path: String,
+    server_jar: String,
+    java_bin: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<SmokeTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_server_smoke_test(
+            &PathBuf::from(path),
+            &PathBuf::from(server_jar),
+            java_bin.as_deref(),
+            timeout_secs.unwrap_or(120),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_bisect_cmd(
+    path: String,
+    server_jar: String,
+    java_bin: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<BisectResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        bisect_mods(
+            &PathBuf::from(path),
+            &PathBuf::from(server_jar),
+            java_bin.as_deref(),
+            timeout_secs.unwrap_or(120),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn create_snapshot_cmd(path: String, label: String) -> Result<SnapshotInfo, String> {
+    create_snapshot(&PathBuf::from(path), &label).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rollback_snapshot_cmd(path: String, snapshot_id: String) -> Result<SnapshotInfo, String> {
+    rollback_snapshot(&PathBuf::from(path), &snapshot_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_workspace_file_cmd(path: String, relative_path: String) -> Result<String, String> {
+    read_workspace_file(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn write_workspace_file_cmd(
+    path: String,
+    relative_path: String,
+    content: String,
+) -> Result<(), String> {
+    write_workspace_file(&PathBuf::from(path), &relative_path, &content)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_workspace_dir_cmd(path: String, relative_path: String) -> Result<(), String> {
+    create_workspace_dir(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_workspace_path_cmd(path: String, relative_path: String) -> Result<(), String> {
+    delete_workspace_path(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExternalEditor {
+    pub id: String,
+    pub label: String,
+}
+
+#[tauri::command]
+fn list_config_files_cmd(path: String) -> Result<Vec<ConfigFileInfo>, String> {
+    list_config_files(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn parse_config_file_cmd(path: String, relative_path: String) -> Result<ParsedConfig, String> {
+    parse_config_file(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_config_entries_cmd(
+    path: String,
+    relative_path: String,
+    entries: Vec<ConfigEntry>,
+) -> Result<(), String> {
+    save_config_entries(&PathBuf::from(path), &relative_path, &entries).map_err(|e| e.to_string())
+}
+
+fn find_editor_binary(editor_id: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        let pf = std::env::var("ProgramFiles").ok().map(PathBuf::from);
+        let pf86 = std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from);
+
+        match editor_id {
+            "notepad" => Some(PathBuf::from("notepad.exe")),
+            "vscode" => {
+                if let Some(l) = &local {
+                    let p = l.join("Programs").join("Microsoft VS Code").join("Code.exe");
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+                if let Some(p) = &pf {
+                    let c = p.join("Microsoft VS Code").join("Code.exe");
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+                None
+            }
+            "notepadpp" => {
+                for base in [pf, pf86].into_iter().flatten() {
+                    let c = base.join("Notepad++").join("notepad++.exe");
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+                None
+            }
+            "cursor" => local
+                .map(|l| l.join("Programs").join("cursor").join("Cursor.exe"))
+                .filter(|p| p.is_file()),
+            "sublime" => pf
+                .map(|p| p.join("Sublime Text").join("sublime_text.exe"))
+                .filter(|p| p.is_file()),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = editor_id;
+        None
+    }
+}
+
+#[tauri::command]
+fn list_external_editors() -> Vec<ExternalEditor> {
+    let mut editors = vec![ExternalEditor {
+        id: "default".to_string(),
+        label: "Default App".to_string(),
+    }];
+
+    for (id, label) in [
+        ("notepad", "Notepad"),
+        ("notepadpp", "Notepad++"),
+        ("vscode", "VS Code"),
+        ("cursor", "Cursor"),
+        ("sublime", "Sublime Text"),
+    ] {
+        if find_editor_binary(id).is_some() {
+            editors.push(ExternalEditor {
+                id: id.to_string(),
+                label: label.to_string(),
+            });
+        }
+    }
+
+    editors
+}
+
+#[tauri::command]
+fn open_file_in_app(
+    path: String,
+    relative_path: String,
+    editor_id: String,
+) -> Result<(), String> {
+    let rel = std::path::Path::new(&relative_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("Invalid relative path: {relative_path}"));
+    }
+    let full_path = PathBuf::from(&path).join(rel);
+    if !full_path.exists() {
+        return Err(format!("File does not exist: {}", full_path.display()));
+    }
+
+    if editor_id == "default" {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", &full_path.to_string_lossy()])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&full_path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&full_path)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+
+    let bin = find_editor_binary(&editor_id)
+        .ok_or_else(|| format!("Editor `{editor_id}` is not installed"))?;
+    std::process::Command::new(bin)
+        .arg(&full_path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+#[tauri::command]
+fn list_log_files_cmd(path: String) -> Result<Vec<LogFileInfo>, String> {
+    list_log_files(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_log_file_cmd(
+    path: String,
+    relative_path: String,
+    max_lines: Option<usize>,
+) -> Result<ParsedLog, String> {
+    read_log_file(&PathBuf::from(path), &relative_path, max_lines.unwrap_or(1500))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_workspace_command(path: String, command: String) -> Result<CommandOutput, String> {
+    let trimmed = command.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Command is empty".to_string());
+    }
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!("Workspace directory does not exist: {path}"));
+    }
+
+    // If command starts with `modpack`, prepend sibling `modpack.exe` path if present
+    let effective_cmd = resolve_modpack_cli_command(&trimmed);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &effective_cmd])
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+
+        #[cfg(not(target_os = "windows"))]
+        let output = std::process::Command::new("sh")
+            .args(["-c", &effective_cmd])
+            .current_dir(&dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+
+        Ok(CommandOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code().unwrap_or(-1),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn resolve_modpack_cli_command(cmd: &str) -> String {
+    let is_modpack = cmd == "modpack" || cmd.starts_with("modpack ");
+    if !is_modpack {
+        return cmd.to_string();
+    }
+    let bin_name = if cfg!(target_os = "windows") {
+        "modpack.exe"
+    } else {
+        "modpack"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(sibling) = exe.parent().map(|d| d.join(bin_name)) {
+            if sibling.is_file() {
+                let rest = cmd.strip_prefix("modpack").unwrap_or("");
+                return format!("& \"{}\" {}", sibling.display(), rest.trim());
+            }
+        }
+    }
+    cmd.to_string()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            list_detected_instances,
+            scan_launcher_locations,
+            reveal_in_explorer,
+            sync_workspace_cmd,
+            open_workspace,
+            init_workspace,
+            adopt_workspace_cmd,
+            search_mods,
+            add_mod_to_workspace,
+            remove_mod_from_workspace,
+            toggle_mod_in_workspace,
+            set_mod_pin_cmd,
+            set_mod_side_cmd,
+            diff_snapshot_cmd,
+            update_mods_cmd,
+            export_mrpack_cmd,
+            export_curseforge_zip_cmd,
+            add_curseforge_mod_cmd,
+            detect_java_cmd,
+            prune_orphans_cmd,
+            export_server_pack_cmd,
+            diff_snapshot_files_cmd,
+            cache_stats_cmd,
+            get_settings_cmd,
+            save_settings_cmd,
+            clear_jar_cache_cmd,
+            search_workspace_text_cmd,
+            search_content_cmd,
+            install_asset_cmd,
+            get_mod_versions_cmd,
+            add_mod_pinned_cmd,
+            import_modpack_cmd,
+            check_migration_cmd,
+            generate_modlist_cmd,
+            generate_changelog_cmd,
+            set_mod_meta_cmd,
+            git_status_cmd,
+            git_init_cmd,
+            git_commit_cmd,
+            scan_studio_assets_cmd,
+            run_smoke_test_cmd,
+            run_bisect_cmd,
+            create_snapshot_cmd,
+            rollback_snapshot_cmd,
+            read_workspace_file_cmd,
+            write_workspace_file_cmd,
+            create_workspace_dir_cmd,
+            delete_workspace_path_cmd,
+            list_config_files_cmd,
+            parse_config_file_cmd,
+            save_config_entries_cmd,
+            list_external_editors,
+            open_file_in_app,
+            list_log_files_cmd,
+            read_log_file_cmd,
+            run_workspace_command,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

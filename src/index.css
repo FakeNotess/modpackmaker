@@ -1,0 +1,223 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   MODPACK STUDIO — TACTILE WORKBENCH DESIGN SYSTEM
+   Crafted like an architectural drafting tool & studio hardware console.
+   Zero neon glows, zero generic SaaS glassmorphism, crisp hairline geometry.
+   ========================================================================== */
+
+:root,
+[data-theme="workbench"] {
+  /* Graphite & Copper — Warm obsidian stone + anodized copper signal */
+  --bg: #111210;
+  --bg-well: #0c0d0b;
+  --surface: #171916;
+  --surface-2: #1f221e;
+  --surface-hover: #262a25;
+  --ink: #eceae4;
+  --ink-2: #c9c6bc;
+  --muted: #8b8980;
+  --faint: #5e5d56;
+  --accent: #e06d3b;
+  --accent-hover: #ea7d4d;
+  --accent-ink: #111210;
+  --accent-soft: rgba(224, 109, 59, 0.13);
+  --accent-line: rgba(224, 109, 59, 0.42);
+  --ok: #98b959;
+  --ok-soft: rgba(152, 185, 89, 0.13);
+  --ok-line: rgba(152, 185, 89, 0.36);
+  --danger: #d95b52;
+  --danger-soft: rgba(217, 91, 82, 0.13);
+  --danger-line: rgba(217, 91, 82, 0.38);
+  --border: rgba(236, 234, 228, 0.1);
+  --border-strong: rgba(236, 234, 228, 0.19);
+  --grid-dot: rgba(236, 234, 228, 0.055);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 28px rgba(0, 0, 0, 0.38);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+[data-theme="paper"] {
+  /* Studio Paper — Warm drafting vellum + India ink + vermilion stamp */
+  --bg: #f3efe6;
+  --bg-well: #e8e3d7;
+  --surface: #faf8f3;
+  --surface-2: #efeae0;
+  --surface-hover: #e5dfd3;
+  --ink: #1b1a17;
+  --ink-2: #3b3933;
+  --muted: #6c685e;
+  --faint: #969185;
+  --accent: #c94a24;
+  --accent-hover: #b43f1c;
+  --accent-ink: #faf8f3;
+  --accent-soft: rgba(201, 74, 36, 0.1);
+  --accent-line: rgba(201, 74, 36, 0.38);
+  --ok: #3e6b35;
+  --ok-soft: rgba(62, 107, 53, 0.11);
+  --ok-line: rgba(62, 107, 53, 0.32);
+  --danger: #b8332a;
+  --danger-soft: rgba(184, 51, 42, 0.1);
+  --danger-line: rgba(184, 51, 42, 0.35);
+  --border: rgba(27, 26, 23, 0.12);
+  --border-strong: rgba(27, 26, 23, 0.24);
+  --grid-dot: rgba(27, 26, 23, 0.08);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 2px 6px rgba(27, 26, 23, 0.06);
+  --shadow-popover: 0 12px 28px rgba(27, 26, 23, 0.16);
+  color-scheme: light;
+}
+
+[data-theme="moss"] {
+  /* Forest Ink — Refined gauthamrsj.org palette without glow blobs */
+  --bg: #0b1110;
+  --bg-well: #080d0c;
+  --surface: #121b18;
+  --surface-2: #182420;
+  --surface-hover: #1f2e29;
+  --ink: #e8f0e9;
+  --ink-2: #c5d4c9;
+  --muted: #849a90;
+  --faint: #586d64;
+  --accent: #c8e858;
+  --accent-hover: #d4f36a;
+  --accent-ink: #0b1110;
+  --accent-soft: rgba(200, 232, 88, 0.12);
+  --accent-line: rgba(200, 232, 88, 0.38);
+  --ok: #8dd67a;
+  --ok-soft: rgba(141, 214, 122, 0.12);
+  --ok-line: rgba(141, 214, 122, 0.35);
+  --danger: #f07664;
+  --danger-soft: rgba(240, 118, 100, 0.13);
+  --danger-line: rgba(240, 118, 100, 0.38);
+  --border: rgba(232, 240, 233, 0.1);
+  --border-strong: rgba(232, 240, 233, 0.2);
+  --grid-dot: rgba(232, 240, 233, 0.055);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 28px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+@layer base {
+  body {
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  h1,
+  h2,
+  .font-display {
+    font-family: "Bricolage Grotesque", "IBM Plex Sans", system-ui, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 1.5px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* Precision hairline scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 1px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--muted);
+  }
+}
+
+/* Architectural drafting canvas — subtle 20px dot grid, zero radial glow blobs */
+.studio-canvas {
+  background-color: var(--bg);
+}
+
+.drafting-grid {
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Milled panel surface — crisp 1px seam + subtle top catch-light */
+.studio-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-panel);
+}
+
+/* Physical tactile button press */
+.btn-tactile {
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease, transform 70ms ease;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Monospace technical index label (replaces generic SaaS pills) */
+.spec-label {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* CodeMirror harmonization so editor blends into any studio finish */
+.cm-editor {
+  background-color: var(--bg-well) !important;
+  color: var(--ink) !important;
+  font-family: "JetBrains Mono", "Cascadia Code", monospace !important;
+  font-size: 12.5px !important;
+}
+
+.cm-editor .cm-gutters {
+  background-color: var(--surface) !important;
+  color: var(--faint) !important;
+  border-right: 1px solid var(--border) !important;
+}
+
+.cm-editor .cm-activeLineGutter {
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+}
+
+.cm-editor .cm-activeLine {
+  background-color: var(--accent-soft) !important;
+}
+
+[data-theme="paper"] .cm-editor {
+  background-color: #faf8f3 !important;
+  color: #1b1a17 !important;
+}
+
+[data-theme="paper"] .cm-editor .cm-content {
+  caret-color: #c94a24 !important;
+}
+
+[data-theme="paper"] .cm-editor .cm-line {
+  color: #1b1a17;
+}
