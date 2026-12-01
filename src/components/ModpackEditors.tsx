@@ -3,17 +3,20 @@ import { invoke } from "@tauri-apps/api/core";
 import CodeMirror from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
+import { StreamLanguage } from "@codemirror/language";
+import { toml as tomlMode } from "@codemirror/legacy-modes/mode/toml";
+import { properties as propertiesMode } from "@codemirror/legacy-modes/mode/properties";
 import { oneDark } from "@codemirror/theme-one-dark";
 import {
-  BookOpen,
+  AlertTriangle,
+  CheckCircle2,
   Code2,
-  Compass,
-  FilePlus,
-  Layout,
+  ExternalLink,
+  FileCode2,
   Plus,
   RefreshCw,
   Save,
-  Shield,
+  ShieldBan,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -52,6 +55,12 @@ interface StudioAssetsSummary {
   other_progression: string[];
 }
 
+export interface InspectorDiagnostic {
+  line: number;
+  severity: "error" | "warning";
+  message: string;
+}
+
 interface ModpackEditorsProps {
   workspacePath: string;
   defaultMode: "easy" | "advanced";
@@ -61,6 +70,210 @@ interface ModpackEditorsProps {
   externalEditors?: ExternalEditor[];
   onStatus: (msg: string) => void;
   onClose?: () => void;
+}
+
+const IN_GAME_WYSIWYG_HINTS: Record<string, { label: string; tip: string }> = {
+  fancymenu: {
+    label: "FancyMenu In-Game Layout Editor",
+    tip: "Press the FancyMenu editor button on the title screen in-game for WYSIWYG layout editing.",
+  },
+  ftbquests: {
+    label: "FTB Quests In-Game Editor",
+    tip: "Run `/ftbquests editing_mode` in-game to edit quest trees visually.",
+  },
+  heracles: {
+    label: "Heracles In-Game Quest Editor",
+    tip: "Open the Heracles quest book with OP permissions to edit quests in-game.",
+  },
+  patchouli: {
+    label: "Patchouli In-Game Book Reload",
+    tip: "Use `/reload` in-game after editing Patchouli book JSON to preview changes live.",
+  },
+};
+
+function stripJson5Comments(raw: string): string {
+  let out = "";
+  let inStr = false;
+  let quote = '"';
+  let esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === quote) inStr = false;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      inStr = true;
+      quote = c;
+      out += c;
+    } else if (c === "/" && raw[i + 1] === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") out += "\n";
+        i++;
+      }
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+/** Lightweight schema & syntax validator for SNBT, JSON/JSON5, and FancyMenu layouts. */
+function validateInspectorContent(
+  filePath: string,
+  content: string
+): InspectorDiagnostic[] {
+  const diags: InspectorDiagnostic[] = [];
+  const lower = filePath.toLowerCase();
+
+  // 1. SNBT validator (FTB Quests / Chunks / Ranks / Teams)
+  if (lower.endsWith(".snbt")) {
+    const stack: { ch: string; line: number }[] = [];
+    const lines = content.split("\n");
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      let inStr = false;
+      let strCh = '"';
+      let esc = false;
+      for (let ci = 0; ci < line.length; ci++) {
+        const ch = line[ci];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === "\\") esc = true;
+          else if (ch === strCh) inStr = false;
+          continue;
+        }
+        if (ch === "#") break;
+        if (ch === '"' || ch === "'") {
+          inStr = true;
+          strCh = ch;
+        } else if (ch === "{" || ch === "[") {
+          stack.push({ ch, line: li + 1 });
+        } else if (ch === "}" || ch === "]") {
+          const expected = ch === "}" ? "{" : "[";
+          const top = stack.pop();
+          if (!top || top.ch !== expected) {
+            diags.push({
+              line: li + 1,
+              severity: "error",
+              message: `SNBT unmatched closing '${ch}'`,
+            });
+          }
+        }
+      }
+      if (inStr) {
+        diags.push({
+          line: li + 1,
+          severity: "error",
+          message: "SNBT unterminated string literal",
+        });
+      }
+    }
+    for (const unclosed of stack) {
+      diags.push({
+        line: unclosed.line,
+        severity: "error",
+        message: `SNBT unclosed '${unclosed.ch}'`,
+      });
+    }
+    return diags;
+  }
+
+  // 2. JSON / JSON5 validator (Heracles, Patchouli, Custom Machinery, Odyssey)
+  if (
+    lower.endsWith(".json") ||
+    lower.endsWith(".json5") ||
+    lower.endsWith(".jsonc")
+  ) {
+    try {
+      const parsed = JSON.parse(stripJson5Comments(content));
+      if (lower.includes("patchouli_books") && parsed && typeof parsed === "object") {
+        if (lower.endsWith("book.json") && !parsed.name) {
+          diags.push({
+            line: 1,
+            severity: "warning",
+            message: "Patchouli book.json is missing required field `name`.",
+          });
+        }
+      }
+      if (lower.includes("custommachinery") && parsed && typeof parsed === "object") {
+        if (!parsed.name || !parsed.appearance) {
+          diags.push({
+            line: 1,
+            severity: "warning",
+            message: "Custom Machinery schema recommends `name` and `appearance` fields.",
+          });
+        }
+      }
+    } catch (err) {
+      diags.push({
+        line: 1,
+        severity: "error",
+        message: `JSON/JSON5 syntax error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    return diags;
+  }
+
+  // 3. FancyMenu layout & asset path validator
+  if (lower.includes("fancymenu") && lower.endsWith(".txt")) {
+    let braceDepth = 0;
+    const lines = content.split("\n");
+    lines.forEach((rawLine, idx) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return;
+      if (trimmed.endsWith("{")) {
+        braceDepth++;
+      } else if (trimmed === "}") {
+        braceDepth--;
+        if (braceDepth < 0) {
+          diags.push({
+            line: idx + 1,
+            severity: "error",
+            message: "FancyMenu unexpected closing `}`.",
+          });
+          braceDepth = 0;
+        }
+      }
+      const pathMatch = trimmed.match(
+        /(?:path|texture|background|image)\s*=\s*(.+)$/i
+      );
+      if (pathMatch) {
+        const assetVal = pathMatch[1].trim().replace(/^["']|["']$/g, "");
+        if (
+          assetVal &&
+          !assetVal.startsWith("[source:") &&
+          !assetVal.startsWith("http") &&
+          !assetVal.includes("kubejs/assets/") &&
+          !assetVal.includes("config/fancymenu/assets/") &&
+          !assetVal.includes(":")
+        ) {
+          diags.push({
+            line: idx + 1,
+            severity: "warning",
+            message: `Asset path \`${assetVal}\` should reference \`config/fancymenu/assets/\`, \`kubejs/assets/\`, or a namespaced resource location.`,
+          });
+        }
+      }
+    });
+    if (braceDepth > 0) {
+      diags.push({
+        line: lines.length,
+        severity: "error",
+        message: `FancyMenu has ${braceDepth} unclosed '{' block(s).`,
+      });
+    }
+  }
+
+  return diags;
 }
 
 export const ModpackEditors = memo(function ModpackEditors({
@@ -92,106 +305,40 @@ export const ModpackEditors = memo(function ModpackEditors({
     other_progression: [],
   });
 
-  // Shared Advanced CodeMirror state
+  // Unified CodeMirror 6 Inspector state
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState("");
   const [fileDirty, setFileDirty] = useState(false);
 
-  // KubeJS Easy Builder state
-  const [kjsAction, setKjsAction] = useState<"shaped" | "shapeless" | "remove" | "tag">("shaped");
+  // High-ROI Visual Builder 1: KubeJS & Custom Machinery
+  const [kjsAction, setKjsAction] = useState<
+    "shaped" | "shapeless" | "smelting" | "remove" | "tag" | "custom_machinery"
+  >("shaped");
   const [kjsFile, setKjsFile] = useState("kubejs/server_scripts/custom_recipes.js");
   const [kjsOutput, setKjsOutput] = useState("minecraft:diamond");
   const [kjsCount, setKjsCount] = useState(1);
   const [kjsGrid, setKjsGrid] = useState<string[]>(Array(9).fill(""));
-  const [kjsTagName, setKjsTagName] = useState("forge:gems/custom");
+  const [kjsSmeltInput, setKjsSmeltInput] = useState("minecraft:raw_iron");
+  const [kjsTagName, setKjsTagName] = useState("c:gems/custom");
+  const [cmMachineId, setCmMachineId] = useState("alloy_smelter");
+  const [cmMachineName, setCmMachineName] = useState("Alloy Smelter");
 
-  // FancyMenu Easy Builder state
-  const [fmScreen, setFmScreen] = useState("title_screen");
-  const [fmFile, setFmFile] = useState("config/fancymenu/customization/custom_title.txt");
-  const [fmBgImage, setFmBgImage] = useState("");
-  const [fmButtons, setFmButtons] = useState<
-    { label: string; action: string; value: string; x: number; y: number }[]
-  >([
-    {
-      label: "Discord",
-      action: "openlink",
-      value: "https://discord.gg/example",
-      x: 10,
-      y: 10,
-    },
-  ]);
-  const [obliterateItem, setObliterateItem] = useState("");
+  // High-ROI Visual Builder 2: Item Obliterator (`config/item_obliterator.json5`)
+  const [obliterateRuleType, setObliterateRuleType] = useState<"item" | "tag" | "mod">("item");
+  const [obliterateInput, setObliterateInput] = useState("");
+  const [obliterateList, setObliterateList] = useState<string[]>([]);
 
-  // FTB Quests Easy Builder state
-  const [ftbFile, setFtbFile] = useState("config/ftbquests/quests/chapters/getting_started.snbt");
-  const [ftbChapterTitle, setFtbChapterTitle] = useState("Getting Started");
-  const [ftbQuestTitle, setFtbQuestTitle] = useState("Gather Wood");
-  const [ftbQuestSub, setFtbQuestSub] = useState("Punch a tree to begin your journey");
-  const [ftbIcon, setFtbIcon] = useState("minecraft:oak_log");
-  const [ftbTaskItem, setFtbTaskItem] = useState("minecraft:oak_log");
-  const [ftbTaskCount, setFtbTaskCount] = useState(16);
-  const [ftbRewardItem, setFtbRewardItem] = useState("minecraft:wooden_pickaxe");
-  const [ftbRewardXp, setFtbRewardXp] = useState(50);
-
-  // FTB Chunks Easy Builder state
-  const [ftbcMaxClaims, setFtbcMaxClaims] = useState(500);
-  const [ftbcMaxForceLoad, setFtbcMaxForceLoad] = useState(25);
-  const [ftbcDisableProtection, setFtbcDisableProtection] = useState(false);
-  const [ftbcFakePlayers, setFtbcFakePlayers] = useState(true);
-
-  // FTB Ranks Easy Builder state
-  const [ftbrId, setFtbrId] = useState("vip");
-  const [ftbrName, setFtbrName] = useState("VIP");
-  const [ftbrPower, setFtbrPower] = useState(50);
-  const [ftbrFormat, setFtbrFormat] = useState("&a[VIP] &r{name}");
-  const [ftbrMaxClaims, setFtbrMaxClaims] = useState(1000);
-  const [ftbrMaxHomes, setFtbrMaxHomes] = useState(5);
-
-  // FTB Teams & Essentials Easy Builder state
-  const [ftbeHome, setFtbeHome] = useState(true);
-  const [ftbeBack, setFtbeBack] = useState(true);
-  const [ftbeTpa, setFtbeTpa] = useState(true);
-  const [ftbeRtp, setFtbeRtp] = useState(true);
-  const [ftbeCooldown, setFtbeCooldown] = useState(30);
-
-  // Heracles Easy Builder state
-  const [herGroup, setHerGroup] = useState("Getting Started");
-  const [herId, setHerId] = useState("first_wood");
-  const [herTitle, setHerTitle] = useState("First Wood");
-  const [herSub, setHerSub] = useState("Collect oak logs to craft basic tools");
-  const [herIcon, setHerIcon] = useState("minecraft:oak_log");
-  const [herTaskItem, setHerTaskItem] = useState("minecraft:oak_log");
-  const [herTaskCount, setHerTaskCount] = useState(8);
-  const [herRewardItem, setHerRewardItem] = useState("minecraft:torch");
-  const [herRewardCount, setHerRewardCount] = useState(8);
-
-  // Argonauts (Odyssey Parties & Guilds) Easy Builder state
-  const [argMaxParty, setArgMaxParty] = useState(8);
-  const [argMaxGuild, setArgMaxGuild] = useState(32);
-  const [argFriendlyFire, setArgFriendlyFire] = useState(false);
-  const [argEnableChat, setArgEnableChat] = useState(true);
-
-  // Cadmus (Odyssey Chunk Claiming) Easy Builder state
-  const [cadMaxClaims, setCadMaxClaims] = useState(100);
-  const [cadMaxChunkLoad, setCadMaxChunkLoad] = useState(16);
-  const [cadPreventExplosions, setCadPreventExplosions] = useState(true);
-  const [cadPreventMobGriefing, setCadPreventMobGriefing] = useState(true);
-  const [cadOfflineProtection, setCadOfflineProtection] = useState(true);
-
-  // Prometheus (Odyssey Permissions & Ranks) Easy Builder state
-  const [promRoleId, setPromRoleId] = useState("vip");
-  const [promRoleName, setPromRoleName] = useState("VIP");
-  const [promPrefix, setPromPrefix] = useState("[VIP] ");
-  const [promColor, setPromColor] = useState("#d4f36a");
-  const [promHomeLimit, setPromHomeLimit] = useState(5);
-  const [promPerms, setPromPerms] = useState("prometheus.home, prometheus.tpa, cadmus.claim");
+  // High-ROI Visual Builder 3: Game Stages (`kubejs/server_scripts/game_stages.js`)
+  const [gsStageName, setGsStageName] = useState("nether_tier");
+  const [gsTargetId, setGsTargetId] = useState("minecraft:netherite_sword");
+  const [gsRuleKind, setGsRuleKind] = useState<"item" | "recipe" | "dimension">("item");
 
   async function refreshAssets() {
     try {
-      const res = await invoke<StudioAssetsSummary>("scan_studio_assets_cmd", {
+      const summary = await invoke<StudioAssetsSummary>("scan_studio_assets_cmd", {
         path: workspacePath,
       });
-      setAssets(res);
+      setAssets(summary);
     } catch (err) {
       onStatus(`Failed to scan studio assets: ${err}`);
     }
@@ -199,69 +346,51 @@ export const ModpackEditors = memo(function ModpackEditors({
 
   useEffect(() => {
     refreshAssets();
+    setActiveFile(null);
+    setFileContent("");
+    setFileDirty(false);
   }, [workspacePath]);
 
   useEffect(() => {
-    setMode(defaultMode);
-  }, [defaultMode]);
+    setGroup(initialGroup);
+  }, [initialGroup]);
 
-  function selectGroup(g: StudioGroup) {
-    setGroup(g);
-    if (g === "scripting") setSub("kubejs");
-    else if (g === "ui_menus") setSub("fancymenu");
-    else if (g === "ftb") setSub("ftbquests");
-    else if (g === "odyssey") setSub("heracles");
-    else setSub("other_progression");
-    setActiveFile(null);
-    setFileDirty(false);
-  }
+  useEffect(() => {
+    setSub(initialSub);
+  }, [initialSub]);
 
-  const currentFileList = useMemo(() => {
-    switch (sub) {
-      case "kubejs":
-        return assets.kubejs_scripts;
-      case "other_scripting":
-        return assets.other_scripting;
-      case "fancymenu":
-        return assets.fancymenu_layouts;
-      case "other_ui":
-        return assets.other_ui_configs;
-      case "ftbquests":
-        return assets.ftbquests_chapters;
-      case "ftbchunks":
-        return assets.ftbchunks_configs;
-      case "ftbranks":
-        return assets.ftbranks_configs;
-      case "ftbteams":
-        return assets.ftbteams_essentials_configs;
-      case "heracles":
-        return assets.heracles_quests;
-      case "argonauts":
-        return assets.argonauts_configs;
-      case "cadmus":
-        return assets.cadmus_configs;
-      case "prometheus":
-        return assets.prometheus_configs;
-      case "other_progression":
-        return assets.other_progression;
+  // Load existing Item Obliterator list when opening Item Obliterator builder
+  useEffect(() => {
+    if (group === "ui_menus" && sub === "other_ui") {
+      invoke<string>("read_workspace_file_cmd", {
+        path: workspacePath,
+        relativePath: "config/item_obliterator.json5",
+      })
+        .then((raw) => {
+          const parsed = JSON.parse(stripJson5Comments(raw));
+          if (Array.isArray(parsed?.blacklisted_items)) {
+            setObliterateList(parsed.blacklisted_items.map(String));
+          }
+        })
+        .catch(() => {});
     }
-  }, [sub, assets]);
+  }, [workspacePath, group, sub]);
 
-  async function openFile(relPath: string) {
+  async function openInspectorFile(relPath: string) {
     try {
-      const txt = await invoke<string>("read_workspace_file_cmd", {
+      const content = await invoke<string>("read_workspace_file_cmd", {
         path: workspacePath,
         relativePath: relPath,
       });
       setActiveFile(relPath);
-      setFileContent(txt);
+      setFileContent(content);
       setFileDirty(false);
     } catch (err) {
-      onStatus(`Cannot open ${relPath}: ${err}`);
+      onStatus(`Could not open ${relPath}: ${err}`);
     }
   }
 
-  async function saveActiveFile() {
+  async function saveInspectorFile() {
     if (!activeFile) return;
     try {
       await invoke("write_workspace_file_cmd", {
@@ -273,415 +402,373 @@ export const ModpackEditors = memo(function ModpackEditors({
       onStatus(`Saved ${activeFile}`);
       refreshAssets();
     } catch (err) {
-      onStatus(`Save failed: ${err}`);
+      onStatus(`Failed to save ${activeFile}: ${err}`);
     }
   }
 
-  // --- Generators for Easy Mode Builders ---
-
-  const generatedKubeJs = useMemo(() => {
-    if (kjsAction === "remove") {
-      return `ServerEvents.recipes(event => {\n  event.remove({ output: '${kjsOutput.trim()}' })\n})\n`;
-    }
-    if (kjsAction === "tag") {
-      return `ServerEvents.tags('item', event => {\n  event.add('${kjsTagName.trim()}', '${kjsOutput.trim()}')\n})\n`;
-    }
-    if (kjsAction === "shapeless") {
-      const inputs = kjsGrid.map((s) => s.trim()).filter(Boolean);
-      const list = inputs.length > 0 ? inputs.map((i) => `'${i}'`).join(", ") : "'minecraft:dirt'";
-      return `ServerEvents.recipes(event => {\n  event.shapeless(Item.of('${kjsOutput.trim()}', ${kjsCount}), [${list}])\n})\n`;
-    }
-    // Shaped 3x3 grid
-    const symbols = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
-    const itemToSym = new Map<string, string>();
-    const rows = ["", "", ""];
-    for (let i = 0; i < 9; i++) {
-      const item = kjsGrid[i].trim();
-      const r = Math.floor(i / 3);
-      if (!item) {
-        rows[r] += " ";
+  async function openInExternalEditor(editorId?: string) {
+    if (!activeFile) return;
+    try {
+      if (editorId) {
+        await invoke("open_file_in_app", {
+          path: workspacePath,
+          relativePath: activeFile,
+          editorId,
+        });
       } else {
-        if (!itemToSym.has(item)) {
-          itemToSym.set(item, symbols[itemToSym.size]);
-        }
-        rows[r] += itemToSym.get(item);
+        await invoke("reveal_in_explorer", {
+          path: `${workspacePath}/${activeFile}`,
+        });
       }
+      onStatus(`Opened ${activeFile} externally.`);
+    } catch (err) {
+      onStatus(`Could not open externally: ${err}`);
     }
-    const keyLines = Array.from(itemToSym.entries())
-      .map(([item, sym]) => `    ${sym}: '${item}'`)
-      .join(",\n");
-    return `ServerEvents.recipes(event => {\n  event.shaped(Item.of('${kjsOutput.trim()}', ${kjsCount}), [\n    '${rows[0]}',\n    '${rows[1]}',\n    '${rows[2]}'\n  ], {\n${keyLines || "    A: 'minecraft:cobblestone'"}\n  })\n})\n`;
-  }, [kjsAction, kjsOutput, kjsCount, kjsGrid, kjsTagName]);
+  }
 
-  const generatedFancyMenu = useMemo(() => {
-    let out = `type = fancymenu_layout\n\nlayout-meta {\n  identifier = ${fmScreen}\n  render_custom_elements_behind_vanilla = false\n}\n`;
-    if (fmBgImage.trim()) {
-      out += `\ncustomization {\n  action = setbackgroundoptions\n  background_path = ${fmBgImage.trim()}\n}\n`;
+  // Does the active sub-editor have a retained High-ROI visual builder?
+  const hasHighRoiBuilder =
+    (group === "scripting" && (sub === "kubejs" || sub === "other_scripting")) ||
+    (group === "ui_menus" && sub === "other_ui") ||
+    (group === "guides" && sub === "other_progression");
+
+  // Consolidated list of files for the unified CodeMirror 6 Schema Inspector
+  const inspectorFiles = useMemo(() => {
+    if (group === "scripting") {
+      return sub === "kubejs" ? assets.kubejs_scripts : assets.other_scripting;
     }
-    for (const btn of fmButtons) {
-      out += `\nelement {\n  element_type = custom_button\n  label = ${btn.label}\n  x = ${btn.x}\n  y = ${btn.y}\n  width = 120\n  height = 20\n  button_action = ${btn.action}\n  button_value = ${btn.value}\n}\n`;
+    if (group === "ui_menus") {
+      return sub === "fancymenu" ? assets.fancymenu_layouts : assets.other_ui_configs;
     }
-    return out;
-  }, [fmScreen, fmBgImage, fmButtons]);
-
-  const generatedFtbQuest = useMemo(() => {
-    const idHex = Math.floor(Math.random() * 0xffff_ffff)
-      .toString(16)
-      .toUpperCase()
-      .padStart(8, "0");
-    return `{\n  id: "${idHex}"\n  group: ""\n  order_index: 0\n  filename: "${ftbFile.split("/").pop()?.replace(".snbt", "") ?? "chapter"}"\n  title: "${ftbChapterTitle}"\n  default_quest_shape: ""\n  quests: [\n    {\n      title: "${ftbQuestTitle}"\n      subtitle: "${ftbQuestSub}"\n      icon: "${ftbIcon}"\n      x: 0.0d\n      y: 0.0d\n      tasks: [{\n        id: "T${idHex}"\n        type: "item"\n        item: "${ftbTaskItem}"\n        count: ${ftbTaskCount}L\n      }]\n      rewards: [\n        {\n          id: "R${idHex}"\n          type: "item"\n          item: "${ftbRewardItem}"\n        }\n        {\n          id: "X${idHex}"\n          type: "xp"\n          xp: ${ftbRewardXp}\n        }\n      ]\n    }\n  ]\n}\n`;
-  }, [ftbFile, ftbChapterTitle, ftbQuestTitle, ftbQuestSub, ftbIcon, ftbTaskItem, ftbTaskCount, ftbRewardItem, ftbRewardXp]);
-
-  const generatedHeracles = useMemo(() => {
-    return JSON.stringify(
-      {
-        dependencies: [],
-        tasks: {
-          collect_item: {
-            type: "heracles:item",
-            item: herTaskItem,
-            amount: herTaskCount,
-            collection: "AUTOMATIC",
-          },
-        },
-        rewards: {
-          give_reward: {
-            type: "heracles:item",
-            item: { id: herRewardItem, count: herRewardCount },
-          },
-        },
-        display: {
-          title: herTitle,
-          subtitle: { text: herSub },
-          icon: { item: { id: herIcon, count: 1 }, type: "heracles:item" },
-          groups: {
-            [herGroup]: { position: [0, 0] },
-          },
-        },
-        settings: {
-          showDependencyArrow: true,
-          repeatable: false,
-          autoClaimRewards: false,
-        },
-      },
-      null,
-      2
-    );
-  }, [herGroup, herTitle, herSub, herIcon, herTaskItem, herTaskCount, herRewardItem, herRewardCount]);
-
-  const generatedFtbChunks = useMemo(
-    () =>
-      `{\n  max_claimed_chunks: ${ftbcMaxClaims}\n  max_force_loaded_chunks: ${ftbcMaxForceLoad}\n  disable_protection: ${ftbcDisableProtection}\n  fake_players: ${ftbcFakePlayers}\n}\n`,
-    [ftbcMaxClaims, ftbcMaxForceLoad, ftbcDisableProtection, ftbcFakePlayers]
-  );
-
-  const generatedFtbRanks = useMemo(
-    () =>
-      `{\n  ${ftbrId.toLowerCase().replace(/[^a-z0-9_]+/g, "_") || "rank"}: {\n    name: "${ftbrName}"\n    power: ${ftbrPower}\n    ftbranks.name_format: "${ftbrFormat}"\n    ftbchunks.max_claimed: ${ftbrMaxClaims}\n    ftbessentials.home.max: ${ftbrMaxHomes}\n  }\n}\n`,
-    [ftbrId, ftbrName, ftbrPower, ftbrFormat, ftbrMaxClaims, ftbrMaxHomes]
-  );
-
-  const generatedFtbEssentials = useMemo(
-    () =>
-      `{\n  teleportation: {\n    home: { enabled: ${ftbeHome}, cooldown: ${ftbeCooldown} }\n    back: { enabled: ${ftbeBack}, cooldown: ${ftbeCooldown} }\n    tpa: { enabled: ${ftbeTpa}, cooldown: ${ftbeCooldown} }\n    rtp: { enabled: ${ftbeRtp}, cooldown: ${ftbeCooldown * 2} }\n  }\n}\n`,
-    [ftbeHome, ftbeBack, ftbeTpa, ftbeRtp, ftbeCooldown]
-  );
-
-  async function handleSaveFtbChunks() {
-    const path = "config/ftbchunks-world.snbt";
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedFtbChunks,
-    });
-    onStatus(`Saved FTB Chunks config to ${path}`);
-    refreshAssets();
-  }
-
-  async function handleSaveFtbRanks() {
-    const path = "config/ftbranks/ranks.snbt";
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedFtbRanks,
-    });
-    onStatus(`Saved FTB Ranks config to ${path}`);
-    refreshAssets();
-  }
-
-  async function handleSaveFtbEssentials() {
-    const path = "config/ftbessentials.snbt";
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedFtbEssentials,
-    });
-    onStatus(`Saved FTB Essentials config to ${path}`);
-    refreshAssets();
-  }
-
-  const generatedArgonauts = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          parties: {
-            maxMembers: argMaxParty,
-            friendlyFire: argFriendlyFire,
-            enableChat: argEnableChat,
-          },
-          guilds: {
-            maxMembers: argMaxGuild,
-            friendlyFire: argFriendlyFire,
-            enableChat: argEnableChat,
-          },
-        },
-        null,
-        2
-      ),
-    [argMaxParty, argMaxGuild, argFriendlyFire, argEnableChat]
-  );
-
-  const generatedCadmus = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          maxClaims: cadMaxClaims,
-          maxChunkLoaded: cadMaxChunkLoad,
-          preventExplosionsInClaims: cadPreventExplosions,
-          preventMobGriefingInClaims: cadPreventMobGriefing,
-          offlineProtection: cadOfflineProtection,
-        },
-        null,
-        2
-      ),
-    [
-      cadMaxClaims,
-      cadMaxChunkLoad,
-      cadPreventExplosions,
-      cadPreventMobGriefing,
-      cadOfflineProtection,
-    ]
-  );
-
-  const generatedPrometheus = useMemo(() => {
-    const permsObj: Record<string, boolean> = {};
-    for (const p of promPerms
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean)) {
-      permsObj[p] = true;
+    if (group === "ftb") {
+      if (sub === "ftbquests") return assets.ftbquests_chapters;
+      if (sub === "ftbchunks") return assets.ftbchunks_configs;
+      if (sub === "ftbranks") return assets.ftbranks_configs;
+      return assets.ftbteams_essentials_configs;
     }
-    return JSON.stringify(
-      {
-        id: promRoleId,
-        display: {
-          name: promRoleName,
-          prefix: promPrefix,
-          color: promColor,
+    if (group === "odyssey") {
+      if (sub === "heracles") return assets.heracles_quests;
+      if (sub === "argonauts") return assets.argonauts_configs;
+      if (sub === "cadmus") return assets.cadmus_configs;
+      return assets.prometheus_configs;
+    }
+    return assets.other_progression;
+  }, [group, sub, assets]);
+
+  const inspectorDiagnostics = useMemo(() => {
+    if (!activeFile) return [];
+    return validateInspectorContent(activeFile, fileContent);
+  }, [activeFile, fileContent]);
+
+  const cmExtensions = useMemo(() => {
+    if (!activeFile) return [];
+    const lower = activeFile.toLowerCase();
+    if (lower.endsWith(".js") || lower.endsWith(".ts")) return [javascript()];
+    if (
+      lower.endsWith(".json") ||
+      lower.endsWith(".json5") ||
+      lower.endsWith(".jsonc")
+    ) {
+      return [json()];
+    }
+    if (lower.endsWith(".toml")) return [StreamLanguage.define(tomlMode)];
+    if (
+      lower.endsWith(".txt") ||
+      lower.endsWith(".properties") ||
+      lower.endsWith(".cfg")
+    ) {
+      return [StreamLanguage.define(propertiesMode)];
+    }
+    return [];
+  }, [activeFile]);
+
+  const wysiwygHint = useMemo(() => {
+    if (sub === "fancymenu") return IN_GAME_WYSIWYG_HINTS.fancymenu;
+    if (sub === "ftbquests") return IN_GAME_WYSIWYG_HINTS.ftbquests;
+    if (sub === "heracles") return IN_GAME_WYSIWYG_HINTS.heracles;
+    if (activeFile?.toLowerCase().includes("patchouli")) {
+      return IN_GAME_WYSIWYG_HINTS.patchouli;
+    }
+    return null;
+  }, [sub, activeFile]);
+
+  // --- High-ROI Builder Actions ---
+
+  async function saveKubeJsBuilder() {
+    if (kjsAction === "custom_machinery") {
+      const slug = cmMachineId.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_") || "custom_machine";
+      const rel = `kubejs/data/custommachinery/machines/${slug}.json`;
+      const schema = {
+        name: cmMachineName.trim() || slug,
+        appearance: {
+          block: "minecraft:iron_block",
+          light: 0,
         },
-        options: {
-          homeLimit: promHomeLimit,
-        },
-        permissions: permsObj,
-      },
-      null,
-      2
-    );
-  }, [promRoleId, promRoleName, promPrefix, promColor, promHomeLimit, promPerms]);
+        components: [
+          {
+            type: "custommachinery:item",
+            id: "input_1",
+            mode: "input",
+          },
+          {
+            type: "custommachinery:item",
+            id: "output_1",
+            mode: "output",
+          },
+          {
+            type: "custommachinery:energy",
+            capacity: 10000,
+            maxInput: 250,
+            maxOutput: 0,
+          },
+        ],
+      };
+      try {
+        await invoke("write_workspace_file_cmd", {
+          path: workspacePath,
+          relativePath: rel,
+          content: JSON.stringify(schema, null, 2) + "\n",
+        });
+        onStatus(`Created Custom Machinery schema: ${rel}`);
+        refreshAssets();
+        openInspectorFile(rel);
+      } catch (err) {
+        onStatus(`Failed writing Custom Machinery JSON: ${err}`);
+      }
+      return;
+    }
 
-  async function handleSaveArgonauts() {
-    const path = "config/argonauts.json";
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedArgonauts,
-    });
-    onStatus(`Saved Argonauts config to ${path}`);
-    refreshAssets();
-  }
+    let snippet = "";
+    const outSpec = kjsCount > 1 ? `'${kjsCount}x ${kjsOutput.trim()}'` : `'${kjsOutput.trim()}'`;
 
-  async function handleSaveCadmus() {
-    const path = "config/cadmus.json";
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedCadmus,
-    });
-    onStatus(`Saved Cadmus config to ${path}`);
-    refreshAssets();
-  }
+    if (kjsAction === "shaped") {
+      const letters = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
+      const keyMap = new Map<string, string>();
+      const rows = ["", "", ""];
+      let nextIdx = 0;
+      for (let i = 0; i < 9; i++) {
+        const val = kjsGrid[i].trim();
+        const r = Math.floor(i / 3);
+        if (!val) {
+          rows[r] += " ";
+        } else {
+          if (!keyMap.has(val)) keyMap.set(val, letters[nextIdx++]);
+          rows[r] += keyMap.get(val);
+        }
+      }
+      const keyEntries = Array.from(keyMap.entries())
+        .map(([item, sym]) => `    ${sym}: '${item}'`)
+        .join(",\n");
+      snippet = `ServerEvents.recipes(event => {\n  event.shaped(${outSpec}, [\n    '${rows[0]}',\n    '${rows[1]}',\n    '${rows[2]}'\n  ], {\n${keyEntries}\n  });\n});\n`;
+    } else if (kjsAction === "shapeless") {
+      const inputs = kjsGrid.map((s) => s.trim()).filter(Boolean);
+      snippet = `ServerEvents.recipes(event => {\n  event.shapeless(${outSpec}, [${inputs.map((i) => `'${i}'`).join(", ")}]);\n});\n`;
+    } else if (kjsAction === "smelting") {
+      snippet = `ServerEvents.recipes(event => {\n  event.smelting(${outSpec}, '${kjsSmeltInput.trim()}');\n});\n`;
+    } else if (kjsAction === "remove") {
+      snippet = `ServerEvents.recipes(event => {\n  event.remove({ output: '${kjsOutput.trim()}' });\n});\n`;
+    } else {
+      snippet = `ServerEvents.tags('item', event => {\n  event.add('${kjsTagName.trim()}', '${kjsOutput.trim()}');\n});\n`;
+    }
 
-  async function handleSavePrometheus() {
-    const safeId = promRoleId.toLowerCase().replace(/[^a-z0-9_-]+/g, "_") || "role";
-    const path = `config/prometheus/roles/${safeId}.json`;
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: generatedPrometheus,
-    });
-    onStatus(`Saved Prometheus role to ${path}`);
-    refreshAssets();
-  }
-
-  async function handleAppendKubeJs() {
-    let existing = "";
     try {
-      existing = await invoke<string>("read_workspace_file_cmd", {
-        path: workspacePath,
-        relativePath: kjsFile,
-      });
-    } catch {
-      // new file
-    }
-    const next = existing.trim() ? `${existing.trimEnd()}\n\n${generatedKubeJs}` : generatedKubeJs;
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: kjsFile,
-      content: next,
-    });
-    onStatus(`Wrote KubeJS snippet to ${kjsFile}`);
-    refreshAssets();
-  }
-
-  async function handleSaveFancyMenu() {
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: fmFile,
-      content: generatedFancyMenu,
-    });
-    onStatus(`Saved FancyMenu layout to ${fmFile}`);
-    refreshAssets();
-  }
-
-  async function handleObliterateItem() {
-    const id = obliterateItem.trim();
-    if (!id) return;
-    const path = "config/item_obliterator.json5";
-    let raw = "";
-    try {
-      raw = await invoke<string>("read_workspace_file_cmd", {
-        path: workspacePath,
-        relativePath: path,
-      });
-    } catch {
-      raw = `{\n  "blacklisted_items": [\n  ]\n}\n`;
-    }
-    const updated = raw.includes('"blacklisted_items"')
-      ? raw.replace(/"blacklisted_items"\s*:\s*\[/, `"blacklisted_items": [\n    "${id}",`)
-      : `${raw}\n// Obliterated: ${id}\n`;
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: path,
-      content: updated,
-    });
-    setObliterateItem("");
-    onStatus(`Added ${id} to ${path}`);
-    refreshAssets();
-  }
-
-  async function handleSaveFtbQuest() {
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: ftbFile,
-      content: generatedFtbQuest,
-    });
-    onStatus(`Saved FTB Quests chapter to ${ftbFile}`);
-    refreshAssets();
-  }
-
-  async function handleSaveHeracles() {
-    const safeGroup = herGroup.toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
-    const safeId = herId.toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
-    const questPath = `config/heracles/quests/${safeGroup}/${safeId}.json`;
-    await invoke("write_workspace_file_cmd", {
-      path: workspacePath,
-      relativePath: questPath,
-      content: generatedHeracles,
-    });
-    // Ensure group is listed in config/heracles/groups.txt
-    let groupsTxt = "";
-    try {
-      groupsTxt = await invoke<string>("read_workspace_file_cmd", {
-        path: workspacePath,
-        relativePath: "config/heracles/groups.txt",
-      });
-    } catch {
-      // new file
-    }
-    if (!groupsTxt.split("\n").map((l) => l.trim()).includes(herGroup)) {
-      const nextGroups = groupsTxt.trim() ? `${groupsTxt.trimEnd()}\n${herGroup}\n` : `${herGroup}\n`;
+      let existing = "";
+      try {
+        existing = await invoke<string>("read_workspace_file_cmd", {
+          path: workspacePath,
+          relativePath: kjsFile,
+        });
+      } catch {}
+      const next = existing.trim() ? `${existing.trimEnd()}\n\n${snippet}` : snippet;
       await invoke("write_workspace_file_cmd", {
         path: workspacePath,
-        relativePath: "config/heracles/groups.txt",
-        content: nextGroups,
+        relativePath: kjsFile,
+        content: next,
       });
+      onStatus(`Appended KubeJS script to ${kjsFile}`);
+      refreshAssets();
+    } catch (err) {
+      onStatus(`Failed writing KubeJS script: ${err}`);
     }
-    onStatus(`Saved Heracles quest to ${questPath}`);
-    refreshAssets();
   }
 
+  async function saveItemObliteratorRules(nextList: string[]) {
+    const rel = "config/item_obliterator.json5";
+    const payload = {
+      configVersion: 2,
+      blacklisted_items: nextList,
+      only_disable_interactions: [],
+      only_disable_attacks: [],
+      only_disable_recipes: [],
+      use_hashmap_optimizations: true,
+    };
+    try {
+      await invoke("write_workspace_file_cmd", {
+        path: workspacePath,
+        relativePath: rel,
+        content:
+          "// Managed by Modpack Studio — Item Obliterator Builder\n" +
+          JSON.stringify(payload, null, 2) +
+          "\n",
+      });
+      setObliterateList(nextList);
+      onStatus(`Saved ${nextList.length} rule(s) to ${rel}`);
+      refreshAssets();
+    } catch (err) {
+      onStatus(`Failed saving Item Obliterator config: ${err}`);
+    }
+  }
+
+  function addObliterateRule() {
+    const raw = obliterateInput.trim();
+    if (!raw) return;
+    const formatted =
+      obliterateRuleType === "mod"
+        ? `!${raw.replace(/^!+/, "").replace(/:.*$/, "")}:*`
+        : obliterateRuleType === "tag"
+          ? `#${raw.replace(/^#+/, "")}`
+          : raw;
+    if (obliterateList.includes(formatted)) return;
+    const next = [...obliterateList, formatted];
+    setObliterateInput("");
+    saveItemObliteratorRules(next);
+  }
+
+  async function appendGameStageRule() {
+    const stage = gsStageName.trim();
+    const target = gsTargetId.trim();
+    if (!stage || !target) return;
+    const rel = "kubejs/server_scripts/game_stages.js";
+    const snippet =
+      gsRuleKind === "item"
+        ? `// Gate item '${target}' behind stage '${stage}'\nAStages.addRestrictionForItem('studio_${stage}', '${stage}', '${target}');\n`
+        : gsRuleKind === "recipe"
+          ? `// Gate recipe output '${target}' behind stage '${stage}'\nAStages.addRestrictionForRecipe('studio_recipe_${stage}', '${stage}', '${target}');\n`
+          : `// Gate dimension '${target}' behind stage '${stage}'\nAStages.addRestrictionForDimension('studio_dim_${stage}', '${stage}', '${target}');\n`;
+    try {
+      let existing = "";
+      try {
+        existing = await invoke<string>("read_workspace_file_cmd", {
+          path: workspacePath,
+          relativePath: rel,
+        });
+      } catch {}
+      const next = existing.trim() ? `${existing.trimEnd()}\n\n${snippet}` : snippet;
+      await invoke("write_workspace_file_cmd", {
+        path: workspacePath,
+        relativePath: rel,
+        content: next,
+      });
+      onStatus(`Added Game Stage rule (${stage} -> ${target}) to ${rel}`);
+      refreshAssets();
+    } catch (err) {
+      onStatus(`Failed writing Game Stages script: ${err}`);
+    }
+  }
+
+  const effectiveView: "visual" | "inspector" =
+    hasHighRoiBuilder && mode === "easy" ? "visual" : "inspector";
+
   return (
-    <div className="h-full flex flex-col min-h-0 bg-[var(--bg-well)] text-[var(--ink)]">
-      {/* Top Studio Header */}
-      <div className="px-4 py-3 border-b border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {(
-            [
-              ["configs", "Config Editor", SlidersHorizontal],
-              ["scripting", "Scripting & Recipes", Code2],
-              ["ui_menus", "UI & Menus", Layout],
-              ["ftb", "FTB Suite", Shield],
-              ["odyssey", "Odyssey Suite", Compass],
-              ["guides", "Guides & Stages", BookOpen],
-            ] as [StudioGroup, string, typeof Code2][]
-          ).map(([g, label, Icon]) => (
-            <button
-              key={g}
-              type="button"
-              onClick={() => selectGroup(g)}
-              className={`px-3 py-1.5 rounded-[4px] text-xs font-medium inline-flex items-center gap-2 transition-colors ${
-                group === g
-                  ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
-                  : "bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--ink)] border border-[var(--border)]"
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{label}</span>
-            </button>
-          ))}
+    <div className="h-full flex flex-col min-h-0 bg-[var(--bg-well)]">
+      {/* Top Group Navigation Bar */}
+      <div className="px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <GroupTab
+            active={group === "configs"}
+            onClick={() => setGroup("configs")}
+            label="Visual Configs"
+            icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
+          />
+          <GroupTab
+            active={group === "scripting"}
+            onClick={() => {
+              setGroup("scripting");
+              setSub("kubejs");
+            }}
+            label="KubeJS & Machinery"
+            icon={<Sparkles className="w-3.5 h-3.5" />}
+          />
+          <GroupTab
+            active={group === "ui_menus"}
+            onClick={() => {
+              setGroup("ui_menus");
+              setSub("other_ui");
+            }}
+            label="Item Obliterator & UI"
+            icon={<ShieldBan className="w-3.5 h-3.5" />}
+          />
+          <GroupTab
+            active={group === "ftb"}
+            onClick={() => {
+              setGroup("ftb");
+              setSub("ftbquests");
+            }}
+            label="FTB Inspector (SNBT)"
+            icon={<FileCode2 className="w-3.5 h-3.5" />}
+          />
+          <GroupTab
+            active={group === "odyssey"}
+            onClick={() => {
+              setGroup("odyssey");
+              setSub("heracles");
+            }}
+            label="Odyssey / Heracles"
+            icon={<Code2 className="w-3.5 h-3.5" />}
+          />
+          <GroupTab
+            active={group === "guides"}
+            onClick={() => {
+              setGroup("guides");
+              setSub("other_progression");
+            }}
+            label="Stages & Patchouli"
+            icon={<Code2 className="w-3.5 h-3.5" />}
+          />
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-[4px] bg-[var(--bg-well)] p-0.5 border border-[var(--border)] text-xs">
-            <button
-              type="button"
-              onClick={() => setMode("easy")}
-              className={`px-2.5 py-1 rounded-[3px] inline-flex items-center gap-1 ${
-                mode === "easy"
-                  ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              <Sparkles className="w-3 h-3" />
-              <span>Easy Builder</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("advanced")}
-              className={`px-2.5 py-1 rounded-[3px] ${
-                mode === "advanced"
-                  ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
-                  : "text-[var(--muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Advanced Code
-            </button>
-          </div>
+          {group !== "configs" && hasHighRoiBuilder && (
+            <div className="inline-flex rounded-[3px] bg-[var(--bg-well)] p-0.5 border border-[var(--border)] text-xs">
+              <button
+                type="button"
+                onClick={() => setMode("easy")}
+                className={`px-2.5 py-1 rounded ${
+                  mode === "easy"
+                    ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                    : "text-[var(--muted)] hover:text-[var(--ink-2)]"
+                }`}
+              >
+                Visual Builder
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("advanced")}
+                className={`px-2.5 py-1 rounded ${
+                  mode === "advanced"
+                    ? "bg-[var(--surface-hover)] text-white font-medium"
+                    : "text-[var(--muted)] hover:text-[var(--ink-2)]"
+                }`}
+              >
+                Schema Inspector
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={refreshAssets}
+            className="px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-white flex items-center gap-1"
+            title="Rescan workspace files"
+          >
+            <RefreshCw className="w-3 h-3" />
+          </button>
+
           {onClose && (
             <button
               type="button"
               onClick={onClose}
-              className="text-xs text-[var(--muted)] hover:text-[var(--ink)] px-2"
+              className="px-2.5 py-1 text-xs rounded border border-[var(--border)] text-[var(--muted)] hover:text-white"
             >
               Close
             </button>
@@ -689,895 +776,586 @@ export const ModpackEditors = memo(function ModpackEditors({
         </div>
       </div>
 
-      {/* Sub-Editor Pill Bar */}
+      {/* Sub-navigation bar when not on Configs */}
       {group !== "configs" && (
-      <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="px-4 py-1.5 border-b border-[var(--border)] bg-[var(--bg-well)] flex flex-wrap items-center gap-1.5">
           {group === "scripting" && (
             <>
-              <SubPill active={sub === "kubejs"} onClick={() => setSub("kubejs")} label={`KubeJS (${assets.kubejs_scripts.length})`} />
-              <SubPill active={sub === "other_scripting"} onClick={() => setSub("other_scripting")} label={`Custom Machinery / Scripts (${assets.other_scripting.length})`} />
+              <SubPill
+                active={sub === "kubejs"}
+                onClick={() => setSub("kubejs")}
+                label={`KubeJS (${assets.kubejs_scripts.length})`}
+              />
+              <SubPill
+                active={sub === "other_scripting"}
+                onClick={() => setSub("other_scripting")}
+                label={`Custom Machinery / Scripts (${assets.other_scripting.length})`}
+              />
             </>
           )}
           {group === "ui_menus" && (
             <>
-              <SubPill active={sub === "fancymenu"} onClick={() => setSub("fancymenu")} label={`FancyMenu (${assets.fancymenu_layouts.length})`} />
-              <SubPill active={sub === "other_ui"} onClick={() => setSub("other_ui")} label={`Drippy / Item Obliterator / Controlling (${assets.other_ui_configs.length})`} />
+              <SubPill
+                active={sub === "other_ui"}
+                onClick={() => setSub("other_ui")}
+                label={`Item Obliterator & UI (${assets.other_ui_configs.length})`}
+              />
+              <SubPill
+                active={sub === "fancymenu"}
+                onClick={() => setSub("fancymenu")}
+                label={`FancyMenu Inspector (${assets.fancymenu_layouts.length})`}
+              />
             </>
           )}
           {group === "ftb" && (
             <>
-              <SubPill active={sub === "ftbquests"} onClick={() => setSub("ftbquests")} label={`FTB Quests (${assets.ftbquests_chapters.length})`} />
-              <SubPill active={sub === "ftbchunks"} onClick={() => setSub("ftbchunks")} label={`FTB Chunks (${assets.ftbchunks_configs.length})`} />
-              <SubPill active={sub === "ftbranks"} onClick={() => setSub("ftbranks")} label={`FTB Ranks (${assets.ftbranks_configs.length})`} />
-              <SubPill active={sub === "ftbteams"} onClick={() => setSub("ftbteams")} label={`FTB Teams & Essentials (${assets.ftbteams_essentials_configs.length})`} />
+              <SubPill
+                active={sub === "ftbquests"}
+                onClick={() => setSub("ftbquests")}
+                label={`FTB Quests (${assets.ftbquests_chapters.length})`}
+              />
+              <SubPill
+                active={sub === "ftbchunks"}
+                onClick={() => setSub("ftbchunks")}
+                label={`FTB Chunks (${assets.ftbchunks_configs.length})`}
+              />
+              <SubPill
+                active={sub === "ftbranks"}
+                onClick={() => setSub("ftbranks")}
+                label={`FTB Ranks (${assets.ftbranks_configs.length})`}
+              />
+              <SubPill
+                active={sub === "ftbteams"}
+                onClick={() => setSub("ftbteams")}
+                label={`FTB Teams & Essentials (${assets.ftbteams_essentials_configs.length})`}
+              />
             </>
           )}
           {group === "odyssey" && (
             <>
-              <SubPill active={sub === "heracles"} onClick={() => setSub("heracles")} label={`Heracles Quests (${assets.heracles_quests.length})`} />
-              <SubPill active={sub === "argonauts"} onClick={() => setSub("argonauts")} label={`Argonauts Teams (${assets.argonauts_configs.length})`} />
-              <SubPill active={sub === "cadmus"} onClick={() => setSub("cadmus")} label={`Cadmus Claims (${assets.cadmus_configs.length})`} />
-              <SubPill active={sub === "prometheus"} onClick={() => setSub("prometheus")} label={`Prometheus Ranks (${assets.prometheus_configs.length})`} />
+              <SubPill
+                active={sub === "heracles"}
+                onClick={() => setSub("heracles")}
+                label={`Heracles (${assets.heracles_quests.length})`}
+              />
+              <SubPill
+                active={sub === "argonauts"}
+                onClick={() => setSub("argonauts")}
+                label={`Argonauts (${assets.argonauts_configs.length})`}
+              />
+              <SubPill
+                active={sub === "cadmus"}
+                onClick={() => setSub("cadmus")}
+                label={`Cadmus (${assets.cadmus_configs.length})`}
+              />
+              <SubPill
+                active={sub === "prometheus"}
+                onClick={() => setSub("prometheus")}
+                label={`Prometheus (${assets.prometheus_configs.length})`}
+              />
             </>
           )}
           {group === "guides" && (
-            <SubPill active={sub === "other_progression"} onClick={() => setSub("other_progression")} label={`Patchouli & Game Stages (${assets.other_progression.length})`} />
+            <SubPill
+              active={sub === "other_progression"}
+              onClick={() => setSub("other_progression")}
+              label={`Game Stages & Patchouli (${assets.other_progression.length})`}
+            />
           )}
         </div>
-        <button
-          type="button"
-          onClick={refreshAssets}
-          className="text-[11px] text-[var(--muted)] hover:text-[var(--accent)] inline-flex items-center gap-1"
-        >
-          <RefreshCw className="w-3 h-3" />
-          <span>Rescan</span>
-        </button>
-      </div>
       )}
 
-      {/* BODY: CONFIG EDITOR OR EASY BUILDER vs ADVANCED CODE EDITOR */}
+      {/* Main Content Area */}
       {group === "configs" ? (
-        <div className="flex-1 flex flex-col min-h-0 p-5 overflow-hidden">
+        <div className="flex-1 min-h-0 p-6">
           <ConfigEditor
             workspacePath={workspacePath}
             editors={externalEditors}
             onStatus={onStatus}
           />
         </div>
-      ) : mode === "easy" ? (
+      ) : effectiveView === "visual" ? (
         <div className="flex-1 overflow-auto p-6">
-          {/* 1. KUBEJS EASY SUB-EDITOR */}
-          {sub === "kubejs" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-4 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  KubeJS Visual Recipe &amp; Tag Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Action</span>
-                    <select
-                      value={kjsAction}
-                      onChange={(e) => setKjsAction(e.target.value as typeof kjsAction)}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 text-[var(--ink)]"
-                    >
-                      <option value="shaped">Shaped 3×3 Recipe</option>
-                      <option value="shapeless">Shapeless Recipe</option>
-                      <option value="remove">Remove Recipe</option>
-                      <option value="tag">Add Item Tag</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Target Script File</span>
-                    <input
-                      type="text"
-                      value={kjsFile}
-                      onChange={(e) => setKjsFile(e.target.value)}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
-                    />
-                  </label>
-                </div>
+          {/* High-ROI Builder 1: KubeJS & Custom Machinery */}
+          {group === "scripting" && (
+            <div className="max-w-3xl space-y-5">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ink)]">
+                  KubeJS Recipe, Tag & Custom Machinery Builder
+                </h2>
+                <p className="text-xs text-[var(--muted)] mt-1">
+                  Generates clean ES6 KubeJS server scripts (`ServerEvents.recipes` / `ServerEvents.tags`) or Custom Machinery machine schemas.
+                </p>
+              </div>
 
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="col-span-2 space-y-1">
-                    <span className="text-[var(--muted)]">
-                      {kjsAction === "remove" ? "Item ID to Remove" : "Output Item ID"}
-                    </span>
-                    <input
-                      type="text"
-                      value={kjsOutput}
-                      onChange={(e) => setKjsOutput(e.target.value)}
-                      placeholder="minecraft:diamond"
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
-                    />
-                  </label>
-                  {(kjsAction === "shaped" || kjsAction === "shapeless") && (
-                    <label className="space-y-1">
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ["shaped", "Shaped Crafting"],
+                    ["shapeless", "Shapeless"],
+                    ["smelting", "Smelting"],
+                    ["remove", "Remove Recipe"],
+                    ["tag", "Tag Injection"],
+                    ["custom_machinery", "Custom Machinery JSON"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setKjsAction(id)}
+                    className={`px-3 py-1.5 rounded text-xs font-medium border ${
+                      kjsAction === id
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]"
+                        : "bg-[var(--surface)] border-[var(--border)] text-[var(--ink-2)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {kjsAction === "custom_machinery" ? (
+                <div className="rounded border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="text-xs space-y-1">
+                      <span className="text-[var(--muted)]">Machine ID (slug)</span>
+                      <input
+                        value={cmMachineId}
+                        onChange={(e) => setCmMachineId(e.target.value)}
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                      />
+                    </label>
+                    <label className="text-xs space-y-1">
+                      <span className="text-[var(--muted)]">Display Name</span>
+                      <input
+                        value={cmMachineName}
+                        onChange={(e) => setCmMachineName(e.target.value)}
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded border border-[var(--border)] bg-[var(--surface)] p-4 space-y-4">
+                  <div className="grid grid-cols-3 gap-3">
+                    <label className="col-span-2 text-xs space-y-1">
+                      <span className="text-[var(--muted)]">Target KubeJS Script</span>
+                      <input
+                        value={kjsFile}
+                        onChange={(e) => setKjsFile(e.target.value)}
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                      />
+                    </label>
+                    <label className="text-xs space-y-1">
                       <span className="text-[var(--muted)]">Count</span>
                       <input
                         type="number"
                         min={1}
                         max={64}
                         value={kjsCount}
-                        onChange={(e) => setKjsCount(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
+                        onChange={(e) => setKjsCount(Number(e.target.value) || 1)}
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block text-xs space-y-1">
+                    <span className="text-[var(--muted)]">
+                      {kjsAction === "remove" ? "Output Item ID to Remove" : "Output / Target Item ID"}
+                    </span>
+                    <input
+                      value={kjsOutput}
+                      onChange={(e) => setKjsOutput(e.target.value)}
+                      placeholder="minecraft:diamond"
+                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                    />
+                  </label>
+
+                  {kjsAction === "smelting" && (
+                    <label className="block text-xs space-y-1">
+                      <span className="text-[var(--muted)]">Smelting Input Item/Tag</span>
+                      <input
+                        value={kjsSmeltInput}
+                        onChange={(e) => setKjsSmeltInput(e.target.value)}
+                        placeholder="minecraft:raw_iron"
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
                       />
                     </label>
                   )}
-                </div>
 
-                {kjsAction === "tag" && (
-                  <label className="block space-y-1">
-                    <span className="text-[var(--muted)]">Tag ID</span>
-                    <input
-                      type="text"
-                      value={kjsTagName}
-                      onChange={(e) => setKjsTagName(e.target.value)}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
-                    />
-                  </label>
-                )}
+                  {kjsAction === "tag" && (
+                    <label className="block text-xs space-y-1">
+                      <span className="text-[var(--muted)]">Item Tag ID</span>
+                      <input
+                        value={kjsTagName}
+                        onChange={(e) => setKjsTagName(e.target.value)}
+                        placeholder="c:gems/custom"
+                        className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                      />
+                    </label>
+                  )}
 
-                {(kjsAction === "shaped" || kjsAction === "shapeless") && (
-                  <div className="space-y-1.5">
-                    <span className="text-[var(--muted)]">
-                      3×3 Crafting Grid (enter item IDs like <code>minecraft:iron_ingot</code>)
-                    </span>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {kjsGrid.map((cell, idx) => (
-                        <input
-                          key={idx}
-                          type="text"
-                          value={cell}
-                          onChange={(e) =>
-                            setKjsGrid((prev) =>
-                              prev.map((v, i) => (i === idx ? e.target.value : v))
-                            )
-                          }
-                          placeholder={`Slot ${idx + 1}`}
-                          className="bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-2 font-mono text-[10px] text-[var(--ink)] placeholder:text-[var(--faint)]"
-                        />
-                      ))}
+                  {(kjsAction === "shaped" || kjsAction === "shapeless") && (
+                    <div className="space-y-1.5">
+                      <span className="text-xs text-[var(--muted)]">
+                        3×3 Crafting Grid (item IDs or `#tags`)
+                      </span>
+                      <div className="grid grid-cols-3 gap-2">
+                        {kjsGrid.map((cell, idx) => (
+                          <input
+                            key={idx}
+                            value={cell}
+                            onChange={(e) => {
+                              const next = [...kjsGrid];
+                              next[idx] = e.target.value;
+                              setKjsGrid(next);
+                            }}
+                            placeholder={`Slot ${idx + 1}`}
+                            className="bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono text-[11px] text-[var(--ink)]"
+                          />
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
 
-                <button
-                  type="button"
-                  onClick={handleAppendKubeJs}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Append &amp; Save to KubeJS Script
-                </button>
-              </div>
-
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated KubeJS Preview</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto whitespace-pre-wrap">
-                  {generatedKubeJs}
-                </pre>
-              </div>
+              <button
+                type="button"
+                onClick={saveKubeJsBuilder}
+                className="px-4 py-2 rounded text-xs font-semibold bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {kjsAction === "custom_machinery" ? "Generate Machine Schema" : "Append to KubeJS Script"}
+              </button>
             </div>
           )}
 
-          {/* 2. FANCYMENU EASY SUB-EDITOR */}
-          {sub === "fancymenu" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-4 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  FancyMenu Visual Layout Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Target Screen</span>
-                    <select
-                      value={fmScreen}
-                      onChange={(e) => setFmScreen(e.target.value)}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 text-[var(--ink)]"
-                    >
-                      <option value="title_screen">Title Screen</option>
-                      <option value="pause_screen">Pause Screen</option>
-                      <option value="select_world_screen">World Select</option>
-                      <option value="join_multiplayer_screen">Multiplayer</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Layout File</span>
-                    <input
-                      type="text"
-                      value={fmFile}
-                      onChange={(e) => setFmFile(e.target.value)}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
-                    />
-                  </label>
+          {/* High-ROI Builder 2: Item Obliterator */}
+          {group === "ui_menus" && sub === "other_ui" && (
+            <div className="max-w-3xl space-y-5">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ink)]">
+                  Item Obliterator Rule Builder
+                </h2>
+                <p className="text-xs text-[var(--muted)] mt-1">
+                  Manage blacklisted items, item tags, and mod-wide bans in `config/item_obliterator.json5`.
+                </p>
+              </div>
+
+              <div className="rounded border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+                <div className="flex gap-2">
+                  <select
+                    value={obliterateRuleType}
+                    onChange={(e) =>
+                      setObliterateRuleType(e.target.value as "item" | "tag" | "mod")
+                    }
+                    className="bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                  >
+                    <option value="item">Item ID</option>
+                    <option value="tag">Item Tag (#)</option>
+                    <option value="mod">Mod-Wide Ban (!mod:*)</option>
+                  </select>
+                  <input
+                    value={obliterateInput}
+                    onChange={(e) => setObliterateInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addObliterateRule();
+                    }}
+                    placeholder={
+                      obliterateRuleType === "mod"
+                        ? "e.g. overpowered_mod"
+                        : obliterateRuleType === "tag"
+                          ? "e.g. c:ores/uranium"
+                          : "e.g. modid:broken_sword"
+                    }
+                    className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={addObliterateRule}
+                    className="px-3 py-1.5 rounded text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)]"
+                  >
+                    Add Rule
+                  </button>
                 </div>
 
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Custom Background Image Path (optional)</span>
-                  <input
-                    type="text"
-                    value={fmBgImage}
-                    onChange={(e) => setFmBgImage(e.target.value)}
-                    placeholder="config/fancymenu/assets/bg.png"
-                    className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-[var(--ink)]"
-                  />
-                </label>
-
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[var(--muted)]">Custom Buttons</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setFmButtons((prev) => [
-                          ...prev,
-                          { label: "New Button", action: "openlink", value: "https://", x: 10, y: 10 + prev.length * 26 },
-                        ])
-                      }
-                      className="text-[var(--accent)] inline-flex items-center gap-1"
-                    >
-                      <Plus className="w-3 h-3" /> Add Button
-                    </button>
-                  </div>
-                  {fmButtons.map((b, i) => (
-                    <div key={i} className="p-2.5 rounded-[4px] bg-[var(--bg-well)] border border-[var(--border)] space-y-1.5">
-                      <div className="flex gap-1.5">
-                        <input
-                          type="text"
-                          value={b.label}
-                          onChange={(e) =>
-                            setFmButtons((prev) =>
-                              prev.map((x, idx) => (idx === i ? { ...x, label: e.target.value } : x))
-                            )
-                          }
-                          placeholder="Label"
-                          className="flex-1 bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1"
-                        />
-                        <select
-                          value={b.action}
-                          onChange={(e) =>
-                            setFmButtons((prev) =>
-                              prev.map((x, idx) => (idx === i ? { ...x, action: e.target.value } : x))
-                            )
-                          }
-                          className="bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1"
-                        >
-                          <option value="openlink">Open Link</option>
-                          <option value="joingame">Join Server</option>
-                          <option value="opencustomgui">Open GUI</option>
-                        </select>
+                {obliterateList.length === 0 ? (
+                  <p className="text-xs text-[var(--faint)] py-3">
+                    No blacklisted items yet. Add an item ID, tag, or mod ID above.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[var(--border)] rounded border border-[var(--border)] bg-[var(--bg-well)]">
+                    {obliterateList.map((rule) => (
+                      <div
+                        key={rule}
+                        className="px-3 py-2 flex items-center justify-between text-xs font-mono text-[var(--ink-2)]"
+                      >
+                        <span>{rule}</span>
                         <button
                           type="button"
-                          onClick={() => setFmButtons((prev) => prev.filter((_, idx) => idx !== i))}
-                          className="text-[var(--danger)] px-1"
+                          onClick={() =>
+                            saveItemObliteratorRules(
+                              obliterateList.filter((r) => r !== rule)
+                            )
+                          }
+                          className="text-[var(--muted)] hover:text-[var(--danger)]"
+                          title="Remove rule"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                      <input
-                        type="text"
-                        value={b.value}
-                        onChange={(e) =>
-                          setFmButtons((prev) =>
-                            prev.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x))
-                          )
-                        }
-                        placeholder="URL / Server IP / GUI ID"
-                        className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 font-mono text-[11px]"
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleSaveFancyMenu}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Save FancyMenu Layout (.txt)
-                </button>
-              </div>
-
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated FancyMenu Layout</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto whitespace-pre-wrap">
-                  {generatedFancyMenu}
-                </pre>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {/* OTHER UI (Item Obliterator Quick-Ban + Drippy/Controlling) */}
-          {sub === "other_ui" && (
-            <div className="max-w-2xl mx-auto studio-card rounded-[4px] p-5 space-y-4 text-xs">
-              <h3 className="text-sm font-semibold text-[var(--ink)]">
-                Item Obliterator Quick-Ban &amp; UI Configs
-              </h3>
-              <p className="text-[var(--muted)]">
-                Quickly blacklist overpowered or duplicate items in <code>config/item_obliterator.json5</code>, or switch to Advanced Code mode to edit Drippy Loading Screen &amp; Controlling configs.
-              </p>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={obliterateItem}
-                  onChange={(e) => setObliterateItem(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleObliterateItem()}
-                  placeholder="Item ID to obliterate (e.g. minecraft:elytra)…"
-                  className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[3px] px-3 py-2 font-mono text-[var(--ink)]"
-                />
-                <button
-                  type="button"
-                  onClick={handleObliterateItem}
-                  className="px-4 py-2 rounded-[3px] bg-[var(--danger)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Obliterate Item
-                </button>
+          {/* High-ROI Builder 3: Game Stages */}
+          {group === "guides" && sub === "other_progression" && (
+            <div className="max-w-3xl space-y-5">
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ink)]">
+                  Game Stages Progression Builder
+                </h2>
+                <p className="text-xs text-[var(--muted)] mt-1">
+                  Gate items, recipes, and dimensions behind progression stages in `kubejs/server_scripts/game_stages.js`.
+                  Switch to <strong>Schema Inspector</strong> to edit Patchouli book JSON directly.
+                </p>
               </div>
-            </div>
-          )}
 
-          {/* 3. FTB QUESTS EASY SUB-EDITOR */}
-          {sub === "ftbquests" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  FTB Quests Chapter &amp; Quest Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Chapter SNBT File</span>
-                    <input type="text" value={ftbFile} onChange={(e) => setFtbFile(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
+              <div className="rounded border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="text-xs space-y-1">
+                    <span className="text-[var(--muted)]">Restriction Kind</span>
+                    <select
+                      value={gsRuleKind}
+                      onChange={(e) =>
+                        setGsRuleKind(e.target.value as "item" | "recipe" | "dimension")
+                      }
+                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                    >
+                      <option value="item">Item</option>
+                      <option value="recipe">Recipe</option>
+                      <option value="dimension">Dimension</option>
+                    </select>
                   </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Chapter Title</span>
-                    <input type="text" value={ftbChapterTitle} onChange={(e) => setFtbChapterTitle(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Quest Title</span>
-                    <input type="text" value={ftbQuestTitle} onChange={(e) => setFtbQuestTitle(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Icon Item ID</span>
-                    <input type="text" value={ftbIcon} onChange={(e) => setFtbIcon(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Subtitle</span>
-                  <input type="text" value={ftbQuestSub} onChange={(e) => setFtbQuestSub(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="col-span-2 space-y-1">
-                    <span className="text-[var(--muted)]">Task Item ID</span>
-                    <input type="text" value={ftbTaskItem} onChange={(e) => setFtbTaskItem(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Count</span>
-                    <input type="number" min={1} value={ftbTaskCount} onChange={(e) => setFtbTaskCount(Math.max(1, parseInt(e.target.value, 10) || 1))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="col-span-2 space-y-1">
-                    <span className="text-[var(--muted)]">Reward Item ID</span>
-                    <input type="text" value={ftbRewardItem} onChange={(e) => setFtbRewardItem(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">XP Reward</span>
-                    <input type="number" min={0} value={ftbRewardXp} onChange={(e) => setFtbRewardXp(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleSaveFtbQuest}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Save FTB Quests Chapter (.snbt)
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated SNBT Preview</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto whitespace-pre-wrap">
-                  {generatedFtbQuest}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* 4. HERACLES EASY SUB-EDITOR */}
-          {sub === "heracles" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  Heracles Quest JSON Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Quest Group</span>
-                    <input type="text" value={herGroup} onChange={(e) => setHerGroup(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Quest File ID</span>
-                    <input type="text" value={herId} onChange={(e) => setHerId(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Title</span>
-                    <input type="text" value={herTitle} onChange={(e) => setHerTitle(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Icon Item ID</span>
-                    <input type="text" value={herIcon} onChange={(e) => setHerIcon(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Subtitle</span>
-                  <input type="text" value={herSub} onChange={(e) => setHerSub(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="col-span-2 space-y-1">
-                    <span className="text-[var(--muted)]">Task Item ID</span>
-                    <input type="text" value={herTaskItem} onChange={(e) => setHerTaskItem(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Amount</span>
-                    <input type="number" min={1} value={herTaskCount} onChange={(e) => setHerTaskCount(Math.max(1, parseInt(e.target.value, 10) || 1))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="col-span-2 space-y-1">
-                    <span className="text-[var(--muted)]">Reward Item ID</span>
-                    <input type="text" value={herRewardItem} onChange={(e) => setHerRewardItem(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Count</span>
-                    <input type="number" min={1} value={herRewardCount} onChange={(e) => setHerRewardCount(Math.max(1, parseInt(e.target.value, 10) || 1))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleSaveHeracles}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Save Heracles Quest (.json)
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated Heracles JSON</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto whitespace-pre-wrap">
-                  {generatedHeracles}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* FTB CHUNKS EASY SUB-EDITOR */}
-          {sub === "ftbchunks" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-4 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  FTB Chunks — Claiming &amp; Force-Load Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Claimed Chunks</span>
-                    <input type="number" min={1} value={ftbcMaxClaims} onChange={(e) => setFtbcMaxClaims(Math.max(1, parseInt(e.target.value, 10) || 1))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Force-Loaded</span>
-                    <input type="number" min={0} value={ftbcMaxForceLoad} onChange={(e) => setFtbcMaxForceLoad(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Allow Fake Players (Deployers, Quarries)</span>
-                  <input type="checkbox" checked={ftbcFakePlayers} onChange={(e) => setFtbcFakePlayers(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Disable Chunk Protection Globally</span>
-                  <input type="checkbox" checked={ftbcDisableProtection} onChange={(e) => setFtbcDisableProtection(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <button type="button" onClick={handleSaveFtbChunks} className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold">
-                  Save config/ftbchunks-world.snbt
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated FTB Chunks SNBT</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedFtbChunks}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* FTB RANKS EASY SUB-EDITOR */}
-          {sub === "ftbranks" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  FTB Ranks — Rank &amp; Permission Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Rank ID</span>
-                    <input type="text" value={ftbrId} onChange={(e) => setFtbrId(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Display Name</span>
-                    <input type="text" value={ftbrName} onChange={(e) => setFtbrName(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Power Level</span>
-                    <input type="number" value={ftbrPower} onChange={(e) => setFtbrPower(parseInt(e.target.value, 10) || 0)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Homes</span>
-                    <input type="number" min={0} value={ftbrMaxHomes} onChange={(e) => setFtbrMaxHomes(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Chat Format</span>
-                    <input type="text" value={ftbrFormat} onChange={(e) => setFtbrFormat(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">FTB Chunks Max Claims</span>
-                    <input type="number" min={0} value={ftbrMaxClaims} onChange={(e) => setFtbrMaxClaims(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <button type="button" onClick={handleSaveFtbRanks} className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold">
-                  Save config/ftbranks/ranks.snbt
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated FTB Ranks SNBT</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedFtbRanks}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* FTB TEAMS & ESSENTIALS EASY SUB-EDITOR */}
-          {sub === "ftbteams" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  FTB Essentials &amp; Teams Config Builder
-                </h3>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Enable /home &amp; /sethome</span>
-                  <input type="checkbox" checked={ftbeHome} onChange={(e) => setFtbeHome(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Enable /back</span>
-                  <input type="checkbox" checked={ftbeBack} onChange={(e) => setFtbeBack(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Enable /tpa</span>
-                  <input type="checkbox" checked={ftbeTpa} onChange={(e) => setFtbeTpa(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Enable /rtp (Random Teleport)</span>
-                  <input type="checkbox" checked={ftbeRtp} onChange={(e) => setFtbeRtp(e.target.checked)} className="accent-[var(--accent)]" />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Command Cooldown (seconds)</span>
-                  <input type="number" min={0} value={ftbeCooldown} onChange={(e) => setFtbeCooldown(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono" />
-                </label>
-                <button type="button" onClick={handleSaveFtbEssentials} className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold">
-                  Save config/ftbessentials.snbt
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated FTB Essentials SNBT</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedFtbEssentials}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* 5. ARGONAUTS (ODYSSEY TEAMS & GUILDS) EASY SUB-EDITOR */}
-          {sub === "argonauts" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-4 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  Argonauts — Parties &amp; Guilds Config Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Party Members</span>
+                  <label className="text-xs space-y-1">
+                    <span className="text-[var(--muted)]">Stage Name</span>
                     <input
-                      type="number"
-                      min={1}
-                      value={argMaxParty}
-                      onChange={(e) => setArgMaxParty(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono"
+                      value={gsStageName}
+                      onChange={(e) => setGsStageName(e.target.value)}
+                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
                     />
                   </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Guild Members</span>
+                  <label className="text-xs space-y-1">
+                    <span className="text-[var(--muted)]">Target ID</span>
                     <input
-                      type="number"
-                      min={1}
-                      value={argMaxGuild}
-                      onChange={(e) => setArgMaxGuild(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono"
+                      value={gsTargetId}
+                      onChange={(e) => setGsTargetId(e.target.value)}
+                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-xs text-[var(--ink)]"
                     />
                   </label>
                 </div>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Allow Friendly Fire in Parties/Guilds</span>
-                  <input
-                    type="checkbox"
-                    checked={argFriendlyFire}
-                    onChange={(e) => setArgFriendlyFire(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Enable Party &amp; Guild Chat</span>
-                  <input
-                    type="checkbox"
-                    checked={argEnableChat}
-                    onChange={(e) => setArgEnableChat(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                </label>
+
                 <button
                   type="button"
-                  onClick={handleSaveArgonauts}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
+                  onClick={appendGameStageRule}
+                  className="px-4 py-1.5 rounded text-xs font-semibold bg-[var(--accent)] text-[var(--accent-ink)] inline-flex items-center gap-1.5"
                 >
-                  Save config/argonauts.json
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Stage Restriction
                 </button>
               </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated Argonauts JSON</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedArgonauts}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* 6. CADMUS (ODYSSEY CHUNK CLAIMING) EASY SUB-EDITOR */}
-          {sub === "cadmus" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-4 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  Cadmus — Land Claiming &amp; Protection Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Claims / Player</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={cadMaxClaims}
-                      onChange={(e) => setCadMaxClaims(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Max Chunk-Loaded</span>
-                    <input
-                      type="number"
-                      min={0}
-                      value={cadMaxChunkLoad}
-                      onChange={(e) => setCadMaxChunkLoad(Math.max(0, parseInt(e.target.value, 10) || 0))}
-                      className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono"
-                    />
-                  </label>
-                </div>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Prevent Explosions in Claims</span>
-                  <input
-                    type="checkbox"
-                    checked={cadPreventExplosions}
-                    onChange={(e) => setCadPreventExplosions(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Prevent Mob Griefing in Claims</span>
-                  <input
-                    type="checkbox"
-                    checked={cadPreventMobGriefing}
-                    onChange={(e) => setCadPreventMobGriefing(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                </label>
-                <label className="flex items-center justify-between py-1">
-                  <span className="text-[var(--ink-2)]">Offline Raid Protection</span>
-                  <input
-                    type="checkbox"
-                    checked={cadOfflineProtection}
-                    onChange={(e) => setCadOfflineProtection(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={handleSaveCadmus}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Save config/cadmus.json
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated Cadmus JSON</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedCadmus}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {/* 7. PROMETHEUS (ODYSSEY RANKS & PERMISSIONS) EASY SUB-EDITOR */}
-          {sub === "prometheus" && (
-            <div className="max-w-4xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div className="studio-card rounded-[4px] p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">
-                  Prometheus — Role &amp; Permission Builder
-                </h3>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Role ID</span>
-                    <input type="text" value={promRoleId} onChange={(e) => setPromRoleId(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Display Name</span>
-                    <input type="text" value={promRoleName} onChange={(e) => setPromRoleName(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Chat Prefix</span>
-                    <input type="text" value={promPrefix} onChange={(e) => setPromPrefix(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--muted)]">Home Limit</span>
-                    <input type="number" min={0} value={promHomeLimit} onChange={(e) => setPromHomeLimit(Math.max(0, parseInt(e.target.value, 10) || 0))} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                  </label>
-                </div>
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Role Color</span>
-                  <input type="text" value={promColor} onChange={(e) => setPromColor(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[var(--muted)]">Permission Nodes (comma-separated)</span>
-                  <input type="text" value={promPerms} onChange={(e) => setPromPerms(e.target.value)} className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" />
-                </label>
-                <button
-                  type="button"
-                  onClick={handleSavePrometheus}
-                  className="w-full py-2 rounded-[4px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold"
-                >
-                  Save Prometheus Role (.json)
-                </button>
-              </div>
-              <div className="studio-card rounded-[4px] p-5 flex flex-col space-y-2 text-xs">
-                <span className="font-semibold text-[var(--muted)]">Generated Prometheus Role JSON</span>
-                <pre className="flex-1 bg-[var(--bg-well)] border border-[var(--border)] rounded-[4px] p-3 font-mono text-[11px] text-[var(--accent)] overflow-auto">
-                  {generatedPrometheus}
-                </pre>
-              </div>
-            </div>
-          )}
-
-          {(sub === "other_scripting" || sub === "other_progression") && (
-            <div className="max-w-2xl mx-auto studio-card rounded-[4px] p-6 text-center space-y-3 text-xs">
-              <p className="text-[var(--muted)]">
-                {sub === "other_scripting"
-                  ? "Custom Machinery, CraftTweaker, and MultiblockTweaker files are edited directly in Advanced Code mode."
-                  : "Patchouli Books and Game Stages files are edited directly in Advanced Code mode."}
-              </p>
-              <button
-                type="button"
-                onClick={() => setMode("advanced")}
-                className="px-4 py-2 rounded-[4px] bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
-              >
-                Switch to Advanced Code Editor ({currentFileList.length} files)
-              </button>
             </div>
           )}
         </div>
       ) : (
-        /* ADVANCED CODE MODE FOR ALL SUB-EDITORS */
+        /* Unified Structured Code & Schema Inspector (CodeMirror 6) */
         <div className="flex-1 flex min-h-0">
-          <aside className="w-64 shrink-0 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col min-h-0">
-            <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between text-xs text-[var(--muted)]">
-              <span className="font-semibold uppercase tracking-wider">
-                Files ({currentFileList.length})
-              </span>
-              <button
-                type="button"
-                title="Create new template file"
-                onClick={() => setMode("easy")}
-                className="text-[var(--accent)] hover:underline inline-flex items-center gap-1"
-              >
-                <FilePlus className="w-3.5 h-3.5" /> New
-              </button>
+          <aside className="w-64 shrink-0 border-r border-[var(--border)] bg-[var(--bg-well)] flex flex-col min-h-0">
+            <div className="px-3 py-2 border-b border-[var(--border)] text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+              Files ({inspectorFiles.length})
             </div>
-            <div className="flex-1 overflow-auto p-2 space-y-1 text-xs">
-              {currentFileList.length === 0 ? (
-                <p className="text-[var(--faint)] p-2">
-                  No files found for this editor yet. Use Easy Builder to create
-                  your first one!
+            <div className="flex-1 overflow-auto p-2 space-y-0.5">
+              {inspectorFiles.length === 0 ? (
+                <p className="text-xs text-[var(--faint)] p-2">
+                  No files discovered in this category yet.
                 </p>
               ) : (
-                currentFileList.map((rel) => (
+                inspectorFiles.map((file) => (
                   <button
-                    key={rel}
+                    key={file}
                     type="button"
-                    onClick={() => openFile(rel)}
-                    className={`w-full text-left px-2.5 py-1.5 rounded-[3px] font-mono text-[11px] truncate ${
-                      activeFile === rel
+                    onClick={() => openInspectorFile(file)}
+                    className={`w-full text-left px-2.5 py-1.5 rounded text-xs truncate font-mono ${
+                      activeFile === file
                         ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-line)]"
-                        : "text-[var(--ink-2)] hover:bg-[var(--surface-2)]"
+                        : "text-[var(--ink-2)] hover:bg-[var(--surface-2)] border border-transparent"
                     }`}
+                    title={file}
                   >
-                    {rel}
+                    {file.split("/").pop()}
+                    <div className="text-[10px] text-[var(--faint)] truncate">
+                      {file}
+                    </div>
                   </button>
                 ))
               )}
             </div>
           </aside>
 
-          <div className="flex-1 flex flex-col min-w-0">
-            {activeFile ? (
+          <section className="flex-1 flex flex-col min-w-0">
+            {!activeFile ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
+                <FileCode2 className="w-7 h-7 text-[var(--faint)]" />
+                <h3 className="text-sm font-semibold text-[var(--ink-2)]">
+                  Structured Code & Schema Inspector
+                </h3>
+                <p className="text-xs text-[var(--faint)] max-w-md">
+                  Select an SNBT, JSON/JSON5, KubeJS, or FancyMenu file on the left to inspect with live syntax & schema validation.
+                </p>
+                {wysiwygHint && (
+                  <p className="text-[11px] text-[var(--muted)] max-w-md pt-2">
+                    <strong>{wysiwygHint.label}:</strong> {wysiwygHint.tip}
+                  </p>
+                )}
+              </div>
+            ) : (
               <>
-                <div className="h-9 px-3 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between text-xs">
-                  <span className="font-mono text-[var(--ink)] truncate">
-                    {activeFile} {fileDirty ? "•" : ""}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={saveActiveFile}
-                    disabled={!fileDirty}
-                    className="px-3 py-1 rounded bg-[var(--accent)] text-[var(--accent-ink)] font-semibold disabled:opacity-40 inline-flex items-center gap-1"
-                  >
-                    <Save className="w-3 h-3" /> Save (Ctrl+S)
-                  </button>
+                <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-xs font-mono text-[var(--ink)] truncate">
+                      {activeFile}
+                    </span>
+                    {fileDirty && (
+                      <span className="text-[11px] text-[var(--danger)] font-medium">
+                        • Unsaved
+                      </span>
+                    )}
+                    {inspectorDiagnostics.length === 0 ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                        <CheckCircle2 className="w-3 h-3" /> Valid
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-amber-400">
+                        <AlertTriangle className="w-3 h-3" />{" "}
+                        {inspectorDiagnostics.length} issue(s)
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {wysiwygHint && (
+                      <button
+                        type="button"
+                        onClick={() => onStatus(wysiwygHint.tip)}
+                        className="px-2.5 py-1 text-xs rounded border border-[var(--border)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-white inline-flex items-center gap-1"
+                        title={wysiwygHint.tip}
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        In-Game Editor
+                      </button>
+                    )}
+
+                    <select
+                      aria-label="Launch in external editor"
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value === "__reveal") openInExternalEditor();
+                        else if (e.target.value) openInExternalEditor(e.target.value);
+                      }}
+                      className="bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2 py-1 text-xs text-[var(--ink-2)]"
+                    >
+                      <option value="">Open External…</option>
+                      <option value="__reveal">Reveal in Explorer</option>
+                      {externalEditors.map((ed) => (
+                        <option key={ed.id} value={ed.id}>
+                          {ed.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={saveInspectorFile}
+                      disabled={!fileDirty}
+                      className={`px-3 py-1 text-xs font-semibold rounded inline-flex items-center gap-1 ${
+                        fileDirty
+                          ? "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)]"
+                          : "bg-[var(--surface-2)] text-[var(--faint)] cursor-not-allowed"
+                      }`}
+                    >
+                      <Save className="w-3 h-3" />
+                      Save
+                    </button>
+                  </div>
                 </div>
-                <div
-                  className="flex-1 min-h-0 overflow-auto select-text"
-                  onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-                      e.preventDefault();
-                      saveActiveFile();
-                    }
-                  }}
-                >
+
+                {inspectorDiagnostics.length > 0 && (
+                  <div className="px-4 py-2 border-b border-[var(--border)] bg-amber-950/30 space-y-1 max-h-28 overflow-auto">
+                    {inspectorDiagnostics.map((d, idx) => (
+                      <div
+                        key={idx}
+                        className={`text-[11px] font-mono ${
+                          d.severity === "error" ? "text-red-400" : "text-amber-300"
+                        }`}
+                      >
+                        Line {d.line}: [{d.severity.toUpperCase()}] {d.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex-1 min-h-0 overflow-hidden">
                   <CodeMirror
                     value={fileContent}
                     height="100%"
                     theme={oneDark}
-                    extensions={
-                      activeFile.endsWith(".js") || activeFile.endsWith(".ts")
-                        ? [javascript()]
-                        : activeFile.endsWith(".json") || activeFile.endsWith(".json5")
-                          ? [json()]
-                          : []
-                    }
+                    extensions={cmExtensions}
                     onChange={(val) => {
                       setFileContent(val);
                       setFileDirty(true);
                     }}
-                    style={{ fontSize: `${editorFontSize}px` }}
-                    className="h-full"
+                    style={{ height: "100%", fontSize: `${editorFontSize}px` }}
                   />
                 </div>
               </>
-            ) : (
-              <div className="flex-1 flex items-center justify-center text-xs text-[var(--faint)]">
-                Select a file on the left to edit, or switch to Easy Builder to
-                generate a new one visually.
-              </div>
             )}
-          </div>
+          </section>
         </div>
       )}
     </div>
   );
 });
+
+function GroupTab({
+  active,
+  onClick,
+  label,
+  icon,
+}: {
+  active: boolean;
+  onClick: () => void;
+  label: string;
+  icon: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`px-2.5 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+        active
+          ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-line)]"
+          : "text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] border border-transparent"
+      }`}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+}
 
 function SubPill({
   active,
@@ -1592,10 +1370,10 @@ function SubPill({
     <button
       type="button"
       onClick={onClick}
-      className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
+      className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
         active
-          ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/35"
-          : "bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] border border-[var(--border)]"
+          ? "bg-[var(--surface-2)] text-[var(--ink)] border border-[var(--border-strong)]"
+          : "text-[var(--muted)] hover:text-[var(--ink-2)] border border-transparent"
       }`}
     >
       {label}

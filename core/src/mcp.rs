@@ -1,9 +1,19 @@
-use crate::config_editor::list_config_files;
+use crate::balance::{run_auto_headless_gear_dump, scan_balance_audit};
+use crate::bisect::{run_auto_bisect, ModDependencyDag};
+use crate::config_editor::{list_config_files, parse_config_file, patch_config_key, ConfigValue};
 use crate::curseforge::unified_search;
 use crate::diagnostics::diagnose_workspace;
+use crate::diagnostics_suite::run_diagnostic_suites;
 use crate::error::Result;
-use crate::manifest::PackManifest;
-use crate::model::ModLoader;
+use crate::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
+use crate::java::run_auto_smoke_test;
+use crate::manifest::{PackLock, PackManifest};
+use crate::model::{ModLoader, Side};
+use crate::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
+use crate::sync::{
+    add_curseforge_mod, add_modrinth_mod, remove_mod, set_mod_pin, set_mod_side, toggle_mod,
+    update_all_mods,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -50,36 +60,7 @@ pub async fn run_stdio_server(workspace_dir: &Path) -> Result<()> {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "tools": [
-                        {
-                            "name": "pack_status",
-                            "description": "Inspect pack.toml metadata, installed mods, and diagnostics for the active modpack workspace.",
-                            "inputSchema": { "type": "object", "properties": {} }
-                        },
-                        {
-                            "name": "search_mods",
-                            "description": "Search Modrinth (and CurseForge if configured) for Minecraft mods.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "query": { "type": "string" },
-                                    "mc_version": { "type": "string" },
-                                    "loader": { "type": "string" }
-                                },
-                                "required": ["query"]
-                            }
-                        },
-                        {
-                            "name": "diagnose_pack",
-                            "description": "Run sync and crash-log/latest.log diagnostics on the active modpack workspace.",
-                            "inputSchema": { "type": "object", "properties": {} }
-                        },
-                        {
-                            "name": "list_configs",
-                            "description": "List editable config files in config/, defaultconfigs/, and options.txt.",
-                            "inputSchema": { "type": "object", "properties": {} }
-                        }
-                    ]
+                    "tools": tool_definitions()
                 }
             }),
             "tools/call" => {
@@ -108,21 +89,256 @@ pub async fn run_stdio_server(workspace_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> String {
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "pack_inspect",
+            "description": "Read pack.toml, index.toml, hard-dependency DAG, active mod list, and workspace diagnostics.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mod_manage",
+            "description": "Search Modrinth/CurseForge, add/remove/pin mods, toggle enabled or client/server side, and run packwiz-compatible updates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["search", "add", "remove", "pin", "toggle", "side", "update"]
+                    },
+                    "query": { "type": "string" },
+                    "mod_id": { "type": "string" },
+                    "platform": { "type": "string", "enum": ["modrinth", "curseforge"] },
+                    "side": { "type": "string", "enum": ["client", "server", "both"] },
+                    "pin": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" },
+                    "mc_version": { "type": "string" },
+                    "loader": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "config_patch",
+            "description": "List configs, read parsed typed keys, or patch a typed key in TOML/JSON/JSON5/Properties files with automatic pre-edit snapshot creation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "patch"] },
+                    "relative_path": { "type": "string" },
+                    "key_path": { "type": "string" },
+                    "value": {}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "audit_run",
+            "description": "Run static balance audit or trigger headless stat dump (`headless: true`) and return OP gear outliers and overlapping damage types.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "headless": { "type": "boolean" },
+                    "timeout_secs": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "bisect_crash",
+            "description": "Run headless smoke test (`mode: \"smoke\"`) or dependency-aware automated crash bisection (`mode: \"bisect\"`) and return structured diagnostics + culprit mod.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["smoke", "bisect"] },
+                    "timeout_secs": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "snapshot_rollback",
+            "description": "List available pre-edit snapshots or restore a specific snapshot by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "restore"] },
+                    "snapshot_id": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "diagnostics_run",
+            "description": "Run automated diagnostic suites (lint, scripts, stress, parity) and return structured issues with culprit mod, file path, line, and suggested fix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "suites": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["lint", "scripts", "stress", "parity", "all"] }
+                    },
+                    "mspt_threshold": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "forensics_parse_log",
+            "description": "Tier 1 deterministic log/crash forensics: attribute culprit mod, matched failure signature, and implicated file/line.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "log_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "forensics_analyze_deep",
+            "description": "Tier 2 AI-integration deep forensics: multi-log correlated timeline, Mixin collision matrix, suspect .pw.toml manifests, and sliced config/KubeJS code context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "log_path": { "type": "string" },
+                    "max_tokens": { "type": "integer" }
+                }
+            }
+        }
+    ])
+}
+
+pub async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> String {
     match name {
-        "pack_status" => match PackManifest::load(workspace_dir) {
+        "pack_inspect" | "pack_status" => match PackManifest::load(workspace_dir) {
             Ok(manifest) => {
+                let lock =
+                    PackLock::load_or_empty(workspace_dir, &manifest.mc_version, manifest.loader)
+                        .ok();
+                let mods_dir = workspace_dir.join("mods");
+                let jars: Vec<String> = std::fs::read_dir(&mods_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let n = e.file_name().to_string_lossy().to_string();
+                                if n.ends_with(".jar") { Some(n) } else { None }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let dag = ModDependencyDag::from_mods_dir(&mods_dir, &jars);
                 let diags = diagnose_workspace(workspace_dir);
                 serde_json::to_string_pretty(&json!({
                     "workspace": workspace_dir.display().to_string(),
                     "manifest": manifest,
-                    "diagnostic_count": diags.len(),
+                    "locked_mods": lock.map(|l| l.locked_mods).unwrap_or_default(),
+                    "dependency_graph": dag.hard_deps,
+                    "diagnostics": diags,
                 }))
                 .unwrap_or_default()
             }
             Err(e) => format!("No pack.toml loaded: {e}"),
         },
-        "search_mods" => {
+        "mod_manage" => handle_mod_manage(workspace_dir, args).await,
+        "config_patch" => handle_config_patch(workspace_dir, args),
+        "audit_run" => {
+            let headless = args
+                .get("headless")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180);
+            if headless {
+                match run_auto_headless_gear_dump(workspace_dir, None, timeout).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("Headless audit failed: {e}"),
+                }
+            } else {
+                let report = scan_balance_audit(workspace_dir);
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            }
+        }
+        "bisect_crash" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("smoke");
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180);
+            if mode == "bisect" {
+                match run_auto_bisect(workspace_dir, None, timeout).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("Auto-bisect failed: {e}"),
+                }
+            } else {
+                match run_auto_smoke_test(workspace_dir, None, timeout).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("Smoke test failed: {e}"),
+                }
+            }
+        }
+        "snapshot_rollback" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            match action {
+                "list" => match list_snapshots(workspace_dir) {
+                    Ok(snaps) => serde_json::to_string_pretty(&snaps).unwrap_or_default(),
+                    Err(e) => format!("Error listing snapshots: {e}"),
+                },
+                "restore" => {
+                    let Some(id) = args.get("snapshot_id").and_then(|v| v.as_str()) else {
+                        return "Missing required `snapshot_id`.".to_string();
+                    };
+                    match rollback_snapshot(workspace_dir, id).await {
+                        Ok(info) => serde_json::to_string_pretty(&info).unwrap_or_default(),
+                        Err(e) => format!("Rollback failed: {e}"),
+                    }
+                }
+                other => format!("Unknown snapshot_rollback action: {other}"),
+            }
+        }
+        "diagnostics_run" => {
+            let suites: Vec<String> = args
+                .get("suites")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["all".to_string()]);
+            let threshold = args
+                .get("mspt_threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(50.0);
+            let report = run_diagnostic_suites(workspace_dir, &suites, threshold);
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        }
+        "forensics_parse_log" => {
+            let log_path = args.get("log_path").and_then(|v| v.as_str());
+            match analyze_log_tier1(workspace_dir, log_path) {
+                Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+                Err(e) => format!("Forensics Tier 1 error: {e}"),
+            }
+        }
+        "forensics_analyze_deep" => {
+            let log_path = args.get("log_path").and_then(|v| v.as_str());
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6000) as usize;
+            match build_tier2_ai_bundle(workspace_dir, log_path, max_tokens) {
+                Ok(bundle) => serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+                Err(e) => format!("Forensics Tier 2 error: {e}"),
+            }
+        }
+        other => format!("Unknown tool: {other}"),
+    }
+}
+
+async fn handle_mod_manage(workspace_dir: &Path, args: &Value) -> String {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "search" => {
             let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
             let mc = args.get("mc_version").and_then(|m| m.as_str());
             let loader = args
@@ -134,14 +350,196 @@ async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> String 
                 Err(e) => format!("Search error: {e}"),
             }
         }
-        "diagnose_pack" => {
-            let diags = diagnose_workspace(workspace_dir);
-            serde_json::to_string_pretty(&diags).unwrap_or_default()
+        "add" => {
+            let Some(mod_id) = args.get("mod_id").and_then(|v| v.as_str()) else {
+                return "Missing `mod_id`.".to_string();
+            };
+            let platform = args
+                .get("platform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("modrinth");
+            let side = args
+                .get("side")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Side::from_str(s).ok())
+                .unwrap_or(Side::Both);
+            let pin = args.get("pin").and_then(|v| v.as_str());
+            let _ = create_snapshot(workspace_dir, &format!("mcp_add_{mod_id}"));
+            let res = if platform.eq_ignore_ascii_case("curseforge") {
+                add_curseforge_mod(workspace_dir, mod_id, side).await
+            } else {
+                add_modrinth_mod(workspace_dir, mod_id, side, pin).await
+            };
+            match res {
+                Ok(out) => serde_json::to_string_pretty(&out).unwrap_or_default(),
+                Err(e) => format!("Add failed: {e}"),
+            }
         }
-        "list_configs" => match list_config_files(workspace_dir) {
+        "remove" => {
+            let Some(mod_id) = args.get("mod_id").and_then(|v| v.as_str()) else {
+                return "Missing `mod_id`.".to_string();
+            };
+            let _ = create_snapshot(workspace_dir, &format!("mcp_remove_{mod_id}"));
+            match remove_mod(workspace_dir, mod_id) {
+                Ok(removed) => json!({ "removed": removed, "mod_id": mod_id }).to_string(),
+                Err(e) => format!("Remove failed: {e}"),
+            }
+        }
+        "pin" => {
+            let Some(mod_id) = args.get("mod_id").and_then(|v| v.as_str()) else {
+                return "Missing `mod_id`.".to_string();
+            };
+            let pin = args.get("pin").and_then(|v| v.as_str()).map(ToString::to_string);
+            match set_mod_pin(workspace_dir, mod_id, pin.clone()) {
+                Ok(changed) => json!({ "changed": changed, "mod_id": mod_id, "pin": pin }).to_string(),
+                Err(e) => format!("Pin failed: {e}"),
+            }
+        }
+        "toggle" => {
+            let Some(mod_id) = args.get("mod_id").and_then(|v| v.as_str()) else {
+                return "Missing `mod_id`.".to_string();
+            };
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            match toggle_mod(workspace_dir, mod_id, enabled) {
+                Ok(changed) => json!({ "changed": changed, "mod_id": mod_id, "enabled": enabled }).to_string(),
+                Err(e) => format!("Toggle failed: {e}"),
+            }
+        }
+        "side" => {
+            let Some(mod_id) = args.get("mod_id").and_then(|v| v.as_str()) else {
+                return "Missing `mod_id`.".to_string();
+            };
+            let side = args
+                .get("side")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Side::from_str(s).ok())
+                .unwrap_or(Side::Both);
+            match set_mod_side(workspace_dir, mod_id, side) {
+                Ok(changed) => json!({ "changed": changed, "mod_id": mod_id, "side": side }).to_string(),
+                Err(e) => format!("Set side failed: {e}"),
+            }
+        }
+        "update" => {
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            match update_all_mods(workspace_dir, dry_run).await {
+                Ok(items) => serde_json::to_string_pretty(&items).unwrap_or_default(),
+                Err(e) => format!("Update failed: {e}"),
+            }
+        }
+        other => format!("Unknown mod_manage action: {other}"),
+    }
+}
+
+fn handle_config_patch(workspace_dir: &Path, args: &Value) -> String {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+    match action {
+        "list" => match list_config_files(workspace_dir) {
             Ok(files) => serde_json::to_string_pretty(&files).unwrap_or_default(),
             Err(e) => format!("Error listing configs: {e}"),
         },
-        other => format!("Unknown tool: {other}"),
+        "read" => {
+            let Some(rel) = args.get("relative_path").and_then(|v| v.as_str()) else {
+                return "Missing `relative_path`.".to_string();
+            };
+            match parse_config_file(workspace_dir, rel) {
+                Ok(parsed) => serde_json::to_string_pretty(&parsed).unwrap_or_default(),
+                Err(e) => format!("Error reading config: {e}"),
+            }
+        }
+        "patch" => {
+            let Some(rel) = args.get("relative_path").and_then(|v| v.as_str()) else {
+                return "Missing `relative_path`.".to_string();
+            };
+            let Some(key_path) = args.get("key_path").and_then(|v| v.as_str()) else {
+                return "Missing `key_path`.".to_string();
+            };
+            let Some(raw_val) = args.get("value") else {
+                return "Missing `value`.".to_string();
+            };
+            let Some(cv) = json_value_to_config_value(raw_val) else {
+                return "Unsupported config value type.".to_string();
+            };
+            match patch_config_key(workspace_dir, rel, key_path, cv) {
+                Ok(updated) => serde_json::to_string_pretty(&updated).unwrap_or_default(),
+                Err(e) => format!("Config patch failed: {e}"),
+            }
+        }
+        other => format!("Unknown config_patch action: {other}"),
+    }
+}
+
+fn json_value_to_config_value(v: &Value) -> Option<ConfigValue> {
+    match v {
+        Value::Bool(b) => Some(ConfigValue::Bool(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(ConfigValue::Int(i))
+            } else {
+                n.as_f64().map(ConfigValue::Float)
+            }
+        }
+        Value::String(s) => Some(ConfigValue::String(s.clone())),
+        Value::Array(arr) => Some(ConfigValue::List(
+            arr.iter()
+                .map(|x| x.as_str().map(ToString::to_string).unwrap_or_else(|| x.to_string()))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::init_pack;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn mcp_pack_inspect_config_patch_and_snapshot_rollback() {
+        let dir = tempdir().unwrap();
+        init_pack(dir.path(), "McpPack", "1.21.1", ModLoader::Fabric).unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(
+            dir.path().join("config/test.toml"),
+            "[balance]\n# Damage multiplier\ndamageScale = 2.0\n",
+        )
+        .unwrap();
+
+        let inspect = execute_tool(dir.path(), "pack_inspect", &json!({})).await;
+        assert!(inspect.contains("McpPack"));
+
+        let patched = execute_tool(
+            dir.path(),
+            "config_patch",
+            &json!({
+                "action": "patch",
+                "relative_path": "config/test.toml",
+                "key_path": "balance.damageScale",
+                "value": 1.0
+            }),
+        )
+        .await;
+        assert!(patched.contains("1.0"));
+
+        // Verify snapshot was created before config_patch write
+        let snaps_json = execute_tool(
+            dir.path(),
+            "snapshot_rollback",
+            &json!({ "action": "list" }),
+        )
+        .await;
+        let snaps: Vec<Value> = serde_json::from_str(&snaps_json).unwrap();
+        assert!(!snaps.is_empty());
+
+        // Restore snapshot and confirm config reverted to 2.0
+        let snap_id = snaps[0]["id"].as_str().unwrap();
+        let _ = execute_tool(
+            dir.path(),
+            "snapshot_rollback",
+            &json!({ "action": "restore", "snapshot_id": snap_id }),
+        )
+        .await;
+        let raw = std::fs::read_to_string(dir.path().join("config/test.toml")).unwrap();
+        assert!(raw.contains("damageScale = 2.0"));
     }
 }

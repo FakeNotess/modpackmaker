@@ -99,6 +99,7 @@ pub fn scan_studio_assets(workspace_dir: &Path) -> Result<StudioAssetsSummary> {
     }
 
     collect_matching(workspace_dir, "patchouli_books", &["json"], &mut out.other_progression);
+    collect_matching(workspace_dir, "kubejs/assets", &["json"], &mut out.other_progression);
     collect_matching(workspace_dir, "config/gamestages", &["json", "toml", "cfg"], &mut out.other_progression);
 
     out.kubejs_scripts.sort();

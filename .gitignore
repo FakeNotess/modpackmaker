@@ -8,3 +8,6 @@ Thumbs.db
 # Local agent / dev tooling caches
 .codegraph/
 .projectmem/
+
+# Fetched sidecar binaries (provisioned by `npm run fetch-sidecars`)
+src-tauri/binaries/packwiz-*

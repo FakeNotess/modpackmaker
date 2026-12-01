@@ -59,6 +59,7 @@ pub fn export_mrpack(
     let lock = PackLock::load_or_empty(workspace_dir, &manifest.mc_version, manifest.loader)?;
 
     let mut files = Vec::new();
+    let mut cross_platform_jars: Vec<(String, std::path::PathBuf)> = Vec::new();
     for m in &lock.locked_mods {
         if !m.enabled {
             continue;
@@ -70,12 +71,18 @@ pub fn export_mrpack(
         if !include {
             continue;
         }
+        // Cross-platform CurseForge (or local/unhosted) mods inside a Modrinth pack
+        // are bundled under `overrides/mods/` so the exported `.mrpack` stays self-contained.
+        if m.platform == Platform::CurseForge || m.url.is_empty() || m.sha1.is_none() {
+            let jar_path = workspace_dir.join("mods").join(&m.filename);
+            if jar_path.is_file() {
+                cross_platform_jars.push((m.filename.clone(), jar_path));
+            }
+            continue;
+        }
         let Some(sha1) = &m.sha1 else {
             continue;
         };
-        if m.url.is_empty() {
-            continue;
-        }
 
         let (client_env, server_env) = match m.side {
             Side::Client => ("required", "unsupported"),
@@ -148,6 +155,12 @@ pub fn export_mrpack(
     }
 
     let mut override_files = 0usize;
+    for (filename, jar_path) in &cross_platform_jars {
+        zip.start_file(format!("overrides/mods/{filename}"), options)
+            .map_err(std::io::Error::other)?;
+        zip.write_all(&std::fs::read(jar_path)?)?;
+        override_files += 1;
+    }
     for dir_name in override_dirs {
         let src_dir = workspace_dir.join(dir_name);
         if src_dir.is_dir() {
@@ -161,7 +174,7 @@ pub fn export_mrpack(
 
     Ok(ExportOutcome {
         output_path: output_path.display().to_string(),
-        mod_count: index.files.len(),
+        mod_count: index.files.len() + cross_platform_jars.len(),
         override_files,
     })
 }

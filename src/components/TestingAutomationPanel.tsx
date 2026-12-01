@@ -40,6 +40,25 @@ interface BisectResult {
   summary: string;
 }
 
+interface SuiteIssue {
+  severity: string;
+  suite: string;
+  culprit_mod: string | null;
+  file_path: string | null;
+  line: number | null;
+  message: string;
+  suggested_fix: string | null;
+}
+
+interface SuiteRunReport {
+  suites_run: string[];
+  issues: SuiteIssue[];
+  error_count: number;
+  warning_count: number;
+  avg_mspt: number | null;
+  p95_mspt: number | null;
+}
+
 interface JavaRuntimeOption {
   path: string;
   version: string;
@@ -84,11 +103,14 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
   onDisableCulpritMod,
   onNotify,
 }: TestingAutomationPanelProps) {
-  const [timeoutSecs, setTimeoutSecs] = useState<number>(120);
+  const [timeoutSecs, setTimeoutSecs] = useState<number>(180);
+  const [useCustomJar, setUseCustomJar] = useState<boolean>(false);
   const [runningMode, setRunningMode] = useState<"smoke" | "bisect" | null>(null);
   const [elapsedSecs, setElapsedSecs] = useState<number>(0);
   const [smokeResult, setSmokeResult] = useState<SmokeTestResult | null>(null);
   const [bisectResult, setBisectResult] = useState<BisectResult | null>(null);
+  const [suiteReport, setSuiteReport] = useState<SuiteRunReport | null>(null);
+  const [runningSuite, setRunningSuite] = useState<string | null>(null);
   const [automationOpen, setAutomationOpen] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -124,20 +146,32 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
   }
 
   async function handleRunSmokeTest() {
-    if (!serverJarPath.trim()) {
+    if (useCustomJar && !serverJarPath.trim()) {
       await handlePickJar();
       return;
     }
     setRunningMode("smoke");
     setSmokeResult(null);
     setBisectResult(null);
+    if (!useCustomJar) {
+      onNotify(
+        "info",
+        "Preparing isolated server (auto-downloading Java & server JAR if needed) and running smoke test…"
+      );
+    }
     try {
-      const res = await invoke<SmokeTestResult>("run_smoke_test_cmd", {
-        path: workspacePath,
-        serverJar: serverJarPath.trim(),
-        javaBin: selectedJava.trim() || null,
-        timeoutSecs,
-      });
+      const res = useCustomJar
+        ? await invoke<SmokeTestResult>("run_smoke_test_cmd", {
+            path: workspacePath,
+            serverJar: serverJarPath.trim(),
+            javaBin: selectedJava.trim() || null,
+            timeoutSecs,
+          })
+        : await invoke<SmokeTestResult>("run_auto_smoke_test_cmd", {
+            path: workspacePath,
+            javaBin: selectedJava.trim() || null,
+            timeoutSecs,
+          });
       setSmokeResult(res);
       onNotify(
         res.passed ? "success" : "error",
@@ -153,20 +187,32 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
   }
 
   async function handleRunBisect() {
-    if (!serverJarPath.trim()) {
+    if (useCustomJar && !serverJarPath.trim()) {
       await handlePickJar();
       return;
     }
     setRunningMode("bisect");
     setSmokeResult(null);
     setBisectResult(null);
+    if (!useCustomJar) {
+      onNotify(
+        "info",
+        "Preparing isolated server (auto-downloading Java & server JAR if needed) and bisecting mods…"
+      );
+    }
     try {
-      const res = await invoke<BisectResult>("run_bisect_cmd", {
-        path: workspacePath,
-        serverJar: serverJarPath.trim(),
-        javaBin: selectedJava.trim() || null,
-        timeoutSecs,
-      });
+      const res = useCustomJar
+        ? await invoke<BisectResult>("run_bisect_cmd", {
+            path: workspacePath,
+            serverJar: serverJarPath.trim(),
+            javaBin: selectedJava.trim() || null,
+            timeoutSecs,
+          })
+        : await invoke<BisectResult>("run_auto_bisect_cmd", {
+            path: workspacePath,
+            javaBin: selectedJava.trim() || null,
+            timeoutSecs,
+          });
       setBisectResult(res);
       onNotify(
         res.culprit ? "info" : "success",
@@ -230,93 +276,108 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
       </div>
 
       <div className="p-4 space-y-4">
-        {/* Step 1: Server JAR & Java Setup */}
+        {/* Step 1: Zero-Config Mode Banner + Optional Custom JAR Toggle */}
         <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="spec-label">1. Server Runtime Setup</span>
             <div className="flex items-center gap-2 text-[11px]">
+              <span className="spec-label">Auto-Managed Runner</span>
               <span
                 className={`font-mono ${
                   hasRecommendedJava ? "text-[var(--ok)]" : "text-[var(--accent)]"
                 }`}
               >
-                MC {mcVersion} → Java {recommendedJava} recommended
-                {hasRecommendedJava ? " (installed)" : " (missing)"}
+                MC {mcVersion} → Java {recommendedJava}
+                {hasRecommendedJava ? " ready" : " (auto-downloads on run)"}
               </span>
+            </div>
+            <div className="flex items-center gap-3 text-[11px]">
               <button
                 type="button"
                 onClick={onManageJava}
-                className="text-[11px] text-[var(--ink-2)] hover:text-[var(--accent)] underline underline-offset-2 inline-flex items-center gap-1"
+                className="text-[var(--ink-2)] hover:text-[var(--accent)] underline underline-offset-2 inline-flex items-center gap-1"
               >
                 <Coffee className="w-3 h-3" />
-                <span>Manage / Download Java</span>
+                <span>Java Runtimes</span>
               </button>
+              <label className="inline-flex items-center gap-1.5 text-[var(--muted)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useCustomJar}
+                  onChange={(e) => setUseCustomJar(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Use custom server .jar</span>
+              </label>
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={serverJarPath}
-              onChange={(e) => onServerJarChange(e.target.value)}
-              placeholder="Select a Minecraft server .jar (e.g. fabric-server-launch.jar)…"
-              className="flex-1 min-w-56 bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={handlePickJar}
-              className="btn-tactile px-3 py-1.5 rounded-[3px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
-            >
-              <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>Browse .jar…</span>
-            </button>
-            <select
-              aria-label="Select Java runtime"
-              value={selectedJava}
-              onChange={(e) => onSelectedJavaChange(e.target.value)}
-              className="bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1.5 text-xs text-[var(--ink-2)]"
-            >
-              <option value="">Auto Java ({javaRuntimes[0] ? `Java ${javaRuntimes[0].major_version ?? "?"}` : "none"})</option>
-              {javaRuntimes.map((j) => (
-                <option key={j.path} value={j.path}>
-                  Java {j.major_version ?? "?"} ({j.version})
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Boot timeout"
-              value={timeoutSecs}
-              onChange={(e) => setTimeoutSecs(Number(e.target.value))}
-              className="bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1.5 font-mono text-xs text-[var(--muted)]"
-            >
-              <option value={60}>60s timeout</option>
-              <option value={120}>120s timeout</option>
-              <option value={180}>180s timeout</option>
-              <option value={300}>300s timeout</option>
-            </select>
-          </div>
+          {useCustomJar && (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={serverJarPath}
+                  onChange={(e) => onServerJarChange(e.target.value)}
+                  placeholder="Select a Minecraft server .jar (e.g. fabric-server-launch.jar)…"
+                  className="flex-1 min-w-56 bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2.5 py-1.5 font-mono text-xs text-[var(--ink)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handlePickJar}
+                  className="btn-tactile px-3 py-1.5 rounded-[3px] border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>Browse .jar…</span>
+                </button>
+                <select
+                  aria-label="Select Java runtime"
+                  value={selectedJava}
+                  onChange={(e) => onSelectedJavaChange(e.target.value)}
+                  className="bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1.5 text-xs text-[var(--ink-2)]"
+                >
+                  <option value="">Auto Java ({javaRuntimes[0] ? `Java ${javaRuntimes[0].major_version ?? "?"}` : "auto-download"})</option>
+                  {javaRuntimes.map((j) => (
+                    <option key={j.path} value={j.path}>
+                      Java {j.major_version ?? "?"} ({j.version})
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Boot timeout"
+                  value={timeoutSecs}
+                  onChange={(e) => setTimeoutSecs(Number(e.target.value))}
+                  className="bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1.5 font-mono text-xs text-[var(--muted)]"
+                >
+                  <option value={60}>60s timeout</option>
+                  <option value={120}>120s timeout</option>
+                  <option value={180}>180s timeout</option>
+                  <option value={300}>300s timeout</option>
+                </select>
+              </div>
 
-          {detectedRootJars.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-              <span className="text-[var(--faint)] font-mono">Found in folder:</span>
-              {detectedRootJars.map((jarRel) => {
-                const full = `${workspacePath}\\${jarRel}`;
-                return (
-                  <button
-                    key={jarRel}
-                    type="button"
-                    onClick={() => onServerJarChange(full)}
-                    className={`px-2 py-0.5 rounded-[2px] border font-mono text-[10px] ${
-                      serverJarPath === full
-                        ? "border-[var(--accent-line)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:border-[var(--accent-line)]"
-                    }`}
-                  >
-                    {jarRel}
-                  </button>
-                );
-              })}
-            </div>
+              {detectedRootJars.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                  <span className="text-[var(--faint)] font-mono">Found in folder:</span>
+                  {detectedRootJars.map((jarRel) => {
+                    const full = `${workspacePath}\\${jarRel}`;
+                    return (
+                      <button
+                        key={jarRel}
+                        type="button"
+                        onClick={() => onServerJarChange(full)}
+                        className={`px-2 py-0.5 rounded-[2px] border font-mono text-[10px] ${
+                          serverJarPath === full
+                            ? "border-[var(--accent-line)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-2)] hover:border-[var(--accent-line)]"
+                        }`}
+                      >
+                        {jarRel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -348,9 +409,9 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
               <span>
                 {runningMode === "smoke"
                   ? `Running Smoke Test (${elapsedSecs}s)…`
-                  : serverJarPath.trim()
-                    ? "Run Smoke Test"
-                    : "Pick Server .jar & Run"}
+                  : useCustomJar && !serverJarPath.trim()
+                    ? "Pick Server .jar & Run"
+                    : "Run Smoke Test (1-Click)"}
               </span>
             </button>
           </div>
@@ -381,9 +442,9 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
               <span>
                 {runningMode === "bisect"
                   ? `Bisecting (${elapsedSecs}s)…`
-                  : serverJarPath.trim()
-                    ? "Find Crashing Mod (Auto-Bisect)"
-                    : "Pick Server .jar & Bisect"}
+                  : useCustomJar && !serverJarPath.trim()
+                    ? "Pick Server .jar & Bisect"
+                    : "Find Crashing Mod (1-Click)"}
               </span>
             </button>
           </div>
@@ -477,6 +538,110 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
         )}
 
         {/* Collapsible CLI & MCP Automation Helpers */}
+        {/* Automated Diagnostic Suites (A-E) */}
+        <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="spec-label">Automated Diagnostic Suites (Pre-Flight Lint, Scripts, Stress, Parity)</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ["lint", "Lint"],
+                  ["scripts", "Scripts & Recipes"],
+                  ["stress", "Stress / MSPT"],
+                  ["parity", "Server Parity"],
+                  ["all", "Run All Suites"],
+                ] as [string, string][]
+              ).map(([suiteId, label]) => (
+                <button
+                  key={suiteId}
+                  type="button"
+                  disabled={runningSuite !== null}
+                  onClick={async () => {
+                    setRunningSuite(suiteId);
+                    try {
+                      const rep = await invoke<SuiteRunReport>("run_diagnostic_suites_cmd", {
+                        path: workspacePath,
+                        suites: [suiteId],
+                        msptThreshold: 50.0,
+                      });
+                      setSuiteReport(rep);
+                      onNotify(
+                        rep.error_count > 0 ? "error" : "success",
+                        `Suites [${rep.suites_run.join(", ")}]: ${rep.error_count} error(s), ${rep.warning_count} warning(s)`
+                      );
+                    } catch (err) {
+                      onNotify("error", `Diagnostics failed: ${err}`);
+                    } finally {
+                      setRunningSuite(null);
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-[3px] text-[11px] font-medium border transition-colors ${
+                    suiteId === "all"
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-line)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+                      : "bg-[var(--bg-well)] border-[var(--border)] text-[var(--ink-2)] hover:border-[var(--border-strong)]"
+                  }`}
+                >
+                  {runningSuite === suiteId ? "Running…" : label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {suiteReport && (
+            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-[var(--ink)]">
+                  Ran [{suiteReport.suites_run.join(", ")}] — {suiteReport.error_count} error(s), {suiteReport.warning_count} warning(s)
+                  {suiteReport.avg_mspt != null ? ` · Avg MSPT ${suiteReport.avg_mspt}ms` : ""}
+                </span>
+              </div>
+              {suiteReport.issues.length === 0 ? (
+                <p className="text-[11px] text-[var(--ok)]">All checks passed with zero issues.</p>
+              ) : (
+                <div className="max-h-48 overflow-auto divide-y divide-[var(--border)]">
+                  {suiteReport.issues.map((issue, idx) => (
+                    <div key={idx} className="py-1.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`uppercase font-mono text-[10px] font-bold ${
+                              issue.severity === "error"
+                                ? "text-[var(--danger)]"
+                                : "text-amber-400"
+                            }`}
+                          >
+                            {issue.severity}
+                          </span>
+                          <span className="font-mono text-[10px] text-[var(--faint)]">
+                            [{issue.suite}]
+                          </span>
+                          <span className="text-[11px] text-[var(--ink-2)] truncate">
+                            {issue.message}
+                          </span>
+                        </div>
+                        {issue.culprit_mod && onDisableCulpritMod && (
+                          <button
+                            type="button"
+                            onClick={() => onDisableCulpritMod(issue.culprit_mod!)}
+                            className="shrink-0 px-2 py-0.5 rounded border border-[var(--danger-line)] text-[10px] text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+                          >
+                            Disable {issue.culprit_mod}
+                          </button>
+                        )}
+                      </div>
+                      {issue.suggested_fix && (
+                        <div className="text-[10.5px] text-[var(--muted)]">
+                          Fix: {issue.suggested_fix}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="border-t border-[var(--border)] pt-3">
           <button
             type="button"

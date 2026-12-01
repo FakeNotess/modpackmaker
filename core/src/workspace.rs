@@ -392,6 +392,7 @@ fn collect_nodes(
             name.as_str(),
             ".git"
                 | ".modpack-studio"
+                | ".studio"
                 | "saves"
                 | "screenshots"
                 | "crash-reports"

@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
 use modpack_core::adopt::adopt_workspace;
-use modpack_core::bisect::bisect_mods;
+use modpack_core::bisect::{bisect_mods, run_auto_bisect_with_oracle, BisectOracle};
 use modpack_core::curseforge::unified_search;
 use modpack_core::diagnostics::diagnose_workspace;
+use modpack_core::diagnostics_suite::run_diagnostic_suites;
 use modpack_core::export::{export_curseforge_zip, export_mrpack, export_server_pack};
+use modpack_core::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
 use modpack_core::java::{detect_java_installations, run_server_smoke_test};
 use modpack_core::manifest::{init_pack, PackLock, PackManifest};
 use modpack_core::mcp::run_stdio_server;
@@ -29,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new pack.toml + pack.lock in the target directory
+    /// Initialize a new packwiz-compatible pack.toml + index.toml in the target directory
     Init {
         #[arg(long)]
         name: String,
@@ -67,7 +69,7 @@ enum Commands {
         #[arg(long)]
         pin: Option<String>,
     },
-    /// Remove a mod from pack.toml, pack.lock, and mods/
+    /// Remove a mod from pack.toml, index.toml, and mods/
     Remove { mod_id: String },
     /// Update all unpinned Modrinth mods (use --dry-run to preview)
     Update {
@@ -80,7 +82,7 @@ enum Commands {
         #[arg(long)]
         enable: bool,
     },
-    /// Download any missing .jar files from pack.lock into mods/
+    /// Download any missing .jar files from index.toml into mods/
     Sync,
     /// Export the pack as a side-aware .mrpack or CurseForge .zip archive
     Export {
@@ -91,23 +93,40 @@ enum Commands {
         #[arg(long, default_value = "both")]
         side: Side,
     },
-    /// Run a headless Minecraft server smoke test to verify startup
+    /// Run automated diagnostic suites (`lint`, `scripts`, `stress`, `parity`, `all`) or a headless server smoke test
     Test {
+        /// Diagnostic suite name: lint | scripts | stress | parity | all
+        suite: Option<String>,
         #[arg(long)]
-        server_jar: PathBuf,
+        server_jar: Option<PathBuf>,
         #[arg(long)]
         java: Option<String>,
         #[arg(long, default_value_t = 120)]
         timeout: u64,
+        #[arg(long, default_value_t = 50.0)]
+        mspt_threshold: f64,
     },
-    /// Automatically binary-search mods/ to isolate which mod causes a server crash
+    /// Automatically binary-search mods/ using a Symptom Oracle (`crash`, `regex`, `mspt`, `id`)
     Bisect {
         #[arg(long)]
-        server_jar: PathBuf,
+        server_jar: Option<PathBuf>,
+        #[arg(long, default_value = "crash")]
+        oracle: String,
+        #[arg(long)]
+        pattern: Option<String>,
+        #[arg(long, default_value_t = 45.0)]
+        max_mspt: f64,
+        #[arg(long)]
+        target_id: Option<String>,
         #[arg(long)]
         java: Option<String>,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 180)]
         timeout: u64,
+    },
+    /// Two-Tier Log & Crash Forensics (`parse` for Tier 1, `ai-bundle` for Tier 2 JSON)
+    Forensics {
+        #[command(subcommand)]
+        action: ForensicsAction,
     },
     /// Remove orphaned dependency libraries no longer required by any enabled mod
     Prune,
@@ -118,10 +137,24 @@ enum Commands {
         #[command(subcommand)]
         action: SnapshotAction,
     },
-    /// Roll back pack.toml, pack.lock, and mods/ to a saved snapshot ID
+    /// Roll back pack.toml, index.toml, and mods/ to a saved snapshot ID
     Rollback { snapshot_id: String },
     /// Check workspace health and list detected launcher instances
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum ForensicsAction {
+    /// Tier 1 deterministic culprit attribution for a crash report or latest.log
+    Parse {
+        log_path: Option<String>,
+    },
+    /// Tier 2 deep correlated JSON bundle for AI agents (headless CLI/MCP only)
+    AiBundle {
+        log_path: Option<String>,
+        #[arg(long, default_value_t = 6000)]
+        max_tokens: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -277,32 +310,90 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
             );
         }
         Commands::Test {
+            suite,
             server_jar,
             java,
             timeout,
+            mspt_threshold,
         } => {
-            let res = run_server_smoke_test(dir, &server_jar, java.as_deref(), timeout)?;
-            println!(
-                "Smoke Test: {} ({}s) — {}",
-                if res.passed { "PASSED" } else { "FAILED" },
-                res.duration_secs,
-                res.reason
-            );
-            for d in res.diagnostics {
-                println!("  [{:?}] ({}) {}", d.severity, d.source, d.message);
-            }
-            if !res.passed {
-                std::process::exit(1);
+            if let Some(jar) = server_jar {
+                let res = run_server_smoke_test(dir, &jar, java.as_deref(), timeout)?;
+                println!(
+                    "Smoke Test: {} ({}s) — {}",
+                    if res.passed { "PASSED" } else { "FAILED" },
+                    res.duration_secs,
+                    res.reason
+                );
+                for d in res.diagnostics {
+                    println!("  [{:?}] ({}) {}", d.severity, d.source, d.message);
+                }
+                if !res.passed {
+                    std::process::exit(1);
+                }
+            } else {
+                let target_suite = suite.unwrap_or_else(|| "all".to_string());
+                let report = run_diagnostic_suites(dir, &[target_suite], mspt_threshold);
+                println!(
+                    "Diagnostics [{}]: {} error(s), {} warning(s)",
+                    report.suites_run.join(", "),
+                    report.error_count,
+                    report.warning_count
+                );
+                for issue in &report.issues {
+                    println!(
+                        "  [{}] ({}) {} {}",
+                        issue.severity.to_uppercase(),
+                        issue.suite,
+                        issue.file_path.as_deref().unwrap_or(""),
+                        issue.message
+                    );
+                }
+                if report.error_count > 0 {
+                    std::process::exit(1);
+                }
             }
         }
         Commands::Bisect {
             server_jar,
+            oracle,
+            pattern,
+            max_mspt,
+            target_id,
             java,
             timeout,
         } => {
-            let res = bisect_mods(dir, &server_jar, java.as_deref(), timeout)?;
-            println!("{} ({} steps)", res.summary, res.steps_taken);
+            if let Some(jar) = server_jar {
+                let res = bisect_mods(dir, &jar, java.as_deref(), timeout)?;
+                println!("{} ({} steps)", res.summary, res.steps_taken);
+            } else {
+                let chosen_oracle = match oracle.to_ascii_lowercase().as_str() {
+                    "regex" => BisectOracle::LogRegex {
+                        pattern: pattern.unwrap_or_else(|| "Exception".to_string()),
+                    },
+                    "mspt" => BisectOracle::Mspt { max_mspt },
+                    "id" => BisectOracle::MissingId {
+                        target_id: target_id.unwrap_or_default(),
+                    },
+                    _ => BisectOracle::Crash,
+                };
+                let res =
+                    run_auto_bisect_with_oracle(dir, java.as_deref(), timeout, chosen_oracle).await?;
+                println!("{} ({} steps)", res.summary, res.steps_taken);
+            }
         }
+        Commands::Forensics { action } => match action {
+            ForensicsAction::Parse { log_path } => {
+                let report = analyze_log_tier1(dir, log_path.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            ForensicsAction::AiBundle {
+                log_path,
+                max_tokens,
+            } => {
+                let bundle = build_tier2_ai_bundle(dir, log_path.as_deref(), max_tokens)?;
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            }
+        },
         Commands::Prune => {
             let removed = prune_orphan_mods(dir)?;
             if removed.is_empty() {

@@ -1,4 +1,5 @@
 use crate::error::{CoreError, Result};
+use crate::snapshot::create_snapshot;
 use crate::workspace::{read_workspace_file, write_workspace_file};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,6 +16,17 @@ pub enum ConfigValue {
     List(Vec<String>),
 }
 
+/// Optional numeric range / enum constraints extracted from inline/header comments.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConfigConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_values: Vec<String>,
+}
+
 /// Single editable setting extracted from a config file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigEntry {
@@ -23,6 +35,8 @@ pub struct ConfigEntry {
     pub key: String,
     pub value: ConfigValue,
     pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<ConfigConstraints>,
 }
 
 /// Metadata for a discovered config file in a modpack workspace.
@@ -107,6 +121,62 @@ fn detect_format(filename: &str) -> &'static str {
     }
 }
 
+/// Extract numeric min/max (`Range: a ~ b`, `Range: > a`, `Range: < b`) and enum
+/// (`Allowed Values: A, B, C`) constraints from a config comment string.
+pub fn parse_constraints_from_comment(comment: &str) -> Option<ConfigConstraints> {
+    let mut constraints = ConfigConstraints::default();
+    let mut found = false;
+
+    let lower = comment.to_ascii_lowercase();
+    if let Some(idx) = lower.find("range:") {
+        let rest = comment[idx + 6..].trim();
+        let segment = rest.split([';', '\n']).next().unwrap_or(rest).trim();
+        if let Some((a, b)) = segment.split_once('~') {
+            if let Ok(min_v) = a.trim().parse::<f64>() {
+                constraints.min = Some(min_v);
+                found = true;
+            }
+            let max_token = b.split_whitespace().next().unwrap_or("");
+            if let Ok(max_v) = max_token.trim_end_matches([',', '.']).parse::<f64>() {
+                constraints.max = Some(max_v);
+                found = true;
+            }
+        } else if let Some(after) = segment.strip_prefix(">=").or_else(|| segment.strip_prefix('>')) {
+            let tok = after.split_whitespace().next().unwrap_or("");
+            if let Ok(min_v) = tok.parse::<f64>() {
+                constraints.min = Some(min_v);
+                found = true;
+            }
+        } else if let Some(after) = segment.strip_prefix("<=").or_else(|| segment.strip_prefix('<')) {
+            let tok = after.split_whitespace().next().unwrap_or("");
+            if let Ok(max_v) = tok.parse::<f64>() {
+                constraints.max = Some(max_v);
+                found = true;
+            }
+        }
+    }
+
+    if let Some(idx) = lower.find("allowed values:") {
+        let rest = comment[idx + 15..].trim();
+        let segment = rest.split([';', '\n', '#']).next().unwrap_or(rest).trim();
+        let vals: Vec<String> = segment
+            .split(',')
+            .map(|s| s.trim().trim_matches(['"', '\'', '[', ']']).to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !vals.is_empty() {
+            constraints.allowed_values = vals;
+            found = true;
+        }
+    }
+
+    if found {
+        Some(constraints)
+    } else {
+        None
+    }
+}
+
 /// Parse a workspace config file into structured auto-typed entries.
 pub fn parse_config_file(workspace_dir: &Path, relative_path: &str) -> Result<ParsedConfig> {
     let raw = read_workspace_file(workspace_dir, relative_path)?;
@@ -137,7 +207,8 @@ pub fn parse_config_file(workspace_dir: &Path, relative_path: &str) -> Result<Pa
     })
 }
 
-/// Apply structured entry edits back to a workspace config file.
+/// Apply structured entry edits back to a workspace config file, preserving original comments
+/// and key ordering, and creating a pre-edit snapshot prior to writing.
 pub fn save_config_entries(
     workspace_dir: &Path,
     relative_path: &str,
@@ -151,8 +222,8 @@ pub fn save_config_entries(
     let format = detect_format(&filename);
 
     let updated = match format {
-        "toml" => apply_toml_edits(&raw, entries)?,
-        "json" => apply_json_edits(&raw, entries)?,
+        "toml" => apply_toml_edits_preserving(&raw, entries)?,
+        "json" => apply_json_edits_preserving(&raw, entries)?,
         "properties" => apply_properties_edits(&raw, entries, filename == "options.txt"),
         _ => {
             return Err(CoreError::Other(
@@ -161,7 +232,32 @@ pub fn save_config_entries(
         }
     };
 
+    if updated != raw {
+        let _ = create_snapshot(workspace_dir, &format!("pre_config_{filename}"));
+    }
+
     write_workspace_file(workspace_dir, relative_path, &updated)
+}
+
+/// Patch a single typed key in a config file (used by MCP `config_patch` and automation),
+/// creating a pre-edit snapshot prior to writing.
+pub fn patch_config_key(
+    workspace_dir: &Path,
+    relative_path: &str,
+    key_path: &str,
+    new_value: ConfigValue,
+) -> Result<ConfigEntry> {
+    let mut parsed = parse_config_file(workspace_dir, relative_path)?;
+    if let Some(existing) = parsed.entries.iter_mut().find(|e| e.path == key_path) {
+        existing.value = new_value;
+        let updated_entry = existing.clone();
+        save_config_entries(workspace_dir, relative_path, &parsed.entries)?;
+        Ok(updated_entry)
+    } else {
+        Err(CoreError::Other(format!(
+            "Key `{key_path}` not found in `{relative_path}`"
+        )))
+    }
 }
 
 fn parse_toml_entries(raw: &str) -> std::result::Result<Vec<ConfigEntry>, toml::de::Error> {
@@ -170,6 +266,37 @@ fn parse_toml_entries(raw: &str) -> std::result::Result<Vec<ConfigEntry>, toml::
     let mut out = Vec::new();
     flatten_toml(&val, "", &comments, &mut out);
     Ok(out)
+}
+
+fn extract_inline_comment(line: &str, marker: &str) -> Option<String> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let bytes = line.as_bytes();
+    let m_bytes = marker.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if (in_single || in_double) && c == '\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if !in_single && c == '"' {
+            in_double = !in_double;
+        } else if !in_double && c == '\'' {
+            in_single = !in_single;
+        } else if !in_single && !in_double && bytes[i..].starts_with(m_bytes) {
+            return Some(line[i + m_bytes.len()..].trim().to_string());
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_toml_comments(raw: &str) -> HashMap<String, String> {
@@ -196,13 +323,18 @@ fn extract_toml_comments(raw: &str) -> HashMap<String, String> {
             pending_comments.clear();
             continue;
         }
-        if let Some((k, _)) = trimmed.split_once('=') {
+        if let Some((k, rhs)) = trimmed.split_once('=') {
             let key = k.trim().trim_matches('"');
             let path = if section.is_empty() {
                 key.to_string()
             } else {
                 format!("{section}.{key}")
             };
+            if let Some(inline) = extract_inline_comment(rhs, "#") {
+                if !inline.is_empty() {
+                    pending_comments.push(inline);
+                }
+            }
             if !pending_comments.is_empty() {
                 map.insert(path, pending_comments.join(" "));
                 pending_comments.clear();
@@ -231,12 +363,17 @@ fn flatten_toml(
                 toml::Value::Table(_) => flatten_toml(v, &path, comments, out),
                 _ => {
                     if let Some(cv) = toml_to_config_value(v) {
+                        let comment = comments.get(&path).cloned();
+                        let constraints = comment
+                            .as_deref()
+                            .and_then(parse_constraints_from_comment);
                         out.push(ConfigEntry {
                             path: path.clone(),
                             section: prefix.to_string(),
                             key: k.clone(),
                             value: cv,
-                            comment: comments.get(&path).cloned(),
+                            comment,
+                            constraints,
                         });
                     }
                 }
@@ -263,38 +400,101 @@ fn toml_to_config_value(v: &toml::Value) -> Option<ConfigValue> {
     }
 }
 
-fn config_value_to_toml(v: &ConfigValue) -> toml::Value {
+fn format_toml_value(v: &ConfigValue) -> String {
     match v {
-        ConfigValue::Bool(b) => toml::Value::Boolean(*b),
-        ConfigValue::Int(i) => toml::Value::Integer(*i),
-        ConfigValue::Float(f) => toml::Value::Float(*f),
-        ConfigValue::String(s) => toml::Value::String(s.clone()),
+        ConfigValue::Bool(b) => b.to_string(),
+        ConfigValue::Int(i) => i.to_string(),
+        ConfigValue::Float(f) => {
+            let s = f.to_string();
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        }
+        ConfigValue::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
         ConfigValue::List(items) => {
-            toml::Value::Array(items.iter().cloned().map(toml::Value::String).collect())
+            let formatted: Vec<String> = items
+                .iter()
+                .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+                .collect();
+            format!("[{}]", formatted.join(", "))
         }
     }
 }
 
-fn apply_toml_edits(raw: &str, entries: &[ConfigEntry]) -> Result<String> {
-    let mut root: toml::Value = toml::from_str(raw)?;
-    for entry in entries {
-        let parts: Vec<&str> = entry.path.split('.').collect();
-        set_toml_path(&mut root, &parts, config_value_to_toml(&entry.value));
-    }
-    Ok(toml::to_string_pretty(&root)?)
-}
+/// Surgical line-preserving TOML updater that keeps original comments, blank lines,
+/// inline `#` comments, and key ordering intact.
+fn apply_toml_edits_preserving(raw: &str, entries: &[ConfigEntry]) -> Result<String> {
+    // Validate input is valid TOML first
+    let _: toml::Value = toml::from_str(raw)?;
+    let map: HashMap<&str, &ConfigValue> = entries
+        .iter()
+        .map(|e| (e.path.as_str(), &e.value))
+        .collect();
 
-fn set_toml_path(node: &mut toml::Value, parts: &[&str], value: toml::Value) {
-    if parts.is_empty() {
-        return;
-    }
-    if let toml::Value::Table(map) = node {
-        if parts.len() == 1 {
-            map.insert(parts[0].to_string(), value);
-        } else if let Some(child) = map.get_mut(parts[0]) {
-            set_toml_path(child, &parts[1..], value);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.starts_with("[[") {
+            section = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .to_string();
+            out_lines.push(line.to_string());
+            i += 1;
+            continue;
         }
+        if !trimmed.starts_with('#') && !trimmed.is_empty() {
+            if let Some(eq_pos) = line.find('=') {
+                let lhs = &line[..eq_pos];
+                let rhs = &line[eq_pos + 1..];
+                let key = lhs.trim().trim_matches('"');
+                let path = if section.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{section}.{key}")
+                };
+                if let Some(new_val) = map.get(path.as_str()) {
+                    // Handle multi-line array values by consuming lines until closing `]`
+                    let rhs_trimmed = rhs.trim();
+                    let mut inline_comment = extract_inline_comment(rhs, "#");
+                    if rhs_trimmed.starts_with('[') && !rhs_trimmed.contains(']') {
+                        i += 1;
+                        while i < lines.len() {
+                            if lines[i].contains(']') {
+                                inline_comment = extract_inline_comment(lines[i], "#");
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    let formatted = format_toml_value(new_val);
+                    let suffix = match inline_comment {
+                        Some(c) if !c.is_empty() => format!(" # {c}"),
+                        _ => String::new(),
+                    };
+                    out_lines.push(format!("{}= {}{}", lhs, formatted, suffix));
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+        i += 1;
     }
+
+    let mut result = out_lines.join("\n");
+    if raw.ends_with('\n') {
+        result.push('\n');
+    }
+    Ok(result)
 }
 
 fn strip_json_comments(raw: &str) -> String {
@@ -337,18 +537,95 @@ fn strip_json_comments(raw: &str) -> String {
             i += 1;
         }
     }
-    out
+    // Also strip trailing commas before `}` or `]` for JSON5 compatibility
+    let mut clean = String::with_capacity(out.len());
+    let out_chars: Vec<char> = out.chars().collect();
+    let mut j = 0;
+    in_string = false;
+    escape = false;
+    while j < out_chars.len() {
+        let c = out_chars[j];
+        if in_string {
+            clean.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            clean.push(c);
+            j += 1;
+        } else if c == ',' {
+            let mut k = j + 1;
+            while k < out_chars.len() && out_chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < out_chars.len() && (out_chars[k] == '}' || out_chars[k] == ']') {
+                j += 1;
+            } else {
+                clean.push(c);
+                j += 1;
+            }
+        } else {
+            clean.push(c);
+            j += 1;
+        }
+    }
+    clean
+}
+
+fn extract_json_comments(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut pending: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            pending.clear();
+            continue;
+        }
+        if let Some(c) = trimmed.strip_prefix("//") {
+            pending.push(c.trim().to_string());
+            continue;
+        }
+        if let Some((k, rhs)) = trimmed.split_once(':') {
+            let key = k.trim().trim_matches(['"', '\'']);
+            if let Some(inline) = extract_inline_comment(rhs, "//") {
+                if !inline.is_empty() {
+                    pending.push(inline);
+                }
+            }
+            if !key.is_empty() && !pending.is_empty() {
+                map.insert(key.to_string(), pending.join(" "));
+                pending.clear();
+            }
+        } else {
+            pending.clear();
+        }
+    }
+    map
 }
 
 fn parse_json_entries(raw: &str) -> std::result::Result<Vec<ConfigEntry>, serde_json::Error> {
     let cleaned = strip_json_comments(raw);
     let val: serde_json::Value = serde_json::from_str(&cleaned)?;
+    let comments = extract_json_comments(raw);
     let mut out = Vec::new();
-    flatten_json(&val, "", &mut out);
+    flatten_json(&val, "", &comments, &mut out);
     Ok(out)
 }
 
-fn flatten_json(val: &serde_json::Value, prefix: &str, out: &mut Vec<ConfigEntry>) {
+fn flatten_json(
+    val: &serde_json::Value,
+    prefix: &str,
+    comments: &HashMap<String, String>,
+    out: &mut Vec<ConfigEntry>,
+) {
     if let serde_json::Value::Object(map) = val {
         for (k, v) in map {
             let path = if prefix.is_empty() {
@@ -357,15 +634,23 @@ fn flatten_json(val: &serde_json::Value, prefix: &str, out: &mut Vec<ConfigEntry
                 format!("{prefix}.{k}")
             };
             match v {
-                serde_json::Value::Object(_) => flatten_json(v, &path, out),
+                serde_json::Value::Object(_) => flatten_json(v, &path, comments, out),
                 _ => {
                     if let Some(cv) = json_to_config_value(v) {
+                        let comment = comments
+                            .get(&path)
+                            .or_else(|| comments.get(k))
+                            .cloned();
+                        let constraints = comment
+                            .as_deref()
+                            .and_then(parse_constraints_from_comment);
                         out.push(ConfigEntry {
                             path,
                             section: prefix.to_string(),
                             key: k.clone(),
                             value: cv,
-                            comment: None,
+                            comment,
+                            constraints,
                         });
                     }
                 }
@@ -409,14 +694,73 @@ fn config_value_to_json(v: &ConfigValue) -> serde_json::Value {
     }
 }
 
-fn apply_json_edits(raw: &str, entries: &[ConfigEntry]) -> Result<String> {
-    let cleaned = strip_json_comments(raw);
-    let mut root: serde_json::Value = serde_json::from_str(&cleaned)?;
-    for entry in entries {
-        let parts: Vec<&str> = entry.path.split('.').collect();
-        set_json_path(&mut root, &parts, config_value_to_json(&entry.value));
+/// Preserves JSON5 `//` comments and key ordering when editing scalar fields,
+/// falling back to `serde_json::to_string_pretty` only when a file has no comments.
+fn apply_json_edits_preserving(raw: &str, entries: &[ConfigEntry]) -> Result<String> {
+    let has_comments = raw.contains("//") || raw.contains("/*");
+    if !has_comments {
+        let mut root: serde_json::Value = serde_json::from_str(raw)?;
+        for entry in entries {
+            let parts: Vec<&str> = entry.path.split('.').collect();
+            set_json_path(&mut root, &parts, config_value_to_json(&entry.value));
+        }
+        return Ok(serde_json::to_string_pretty(&root)?);
     }
-    Ok(serde_json::to_string_pretty(&root)?)
+
+    let key_map: HashMap<&str, &ConfigValue> = entries
+        .iter()
+        .map(|e| (e.key.as_str(), &e.value))
+        .collect();
+    let mut out_lines = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+            if let Some(colon) = line.find(':') {
+                let lhs = &line[..colon];
+                let rhs = &line[colon + 1..];
+                let key = lhs.trim().trim_matches(['"', '\'']);
+                if let Some(new_val) = key_map.get(key) {
+                    let rhs_trimmed = rhs.trim();
+                    let mut trailing_comma = rhs_trimmed.trim_end_matches(|c: char| c.is_whitespace()).contains(',');
+                    let mut inline_comment = extract_inline_comment(rhs, "//");
+                    if rhs_trimmed.starts_with('[') && !rhs_trimmed.contains(']') {
+                        i += 1;
+                        while i < lines.len() {
+                            if lines[i].contains(']') {
+                                trailing_comma = lines[i].contains("],");
+                                inline_comment = extract_inline_comment(lines[i], "//");
+                                break;
+                            }
+                            i += 1;
+                        }
+                    } else if let Some(no_comment) = rhs_trimmed.split("//").next() {
+                        trailing_comma = no_comment.trim().ends_with(',');
+                    }
+                    let formatted = serde_json::to_string(&config_value_to_json(new_val))?;
+                    let comma = if trailing_comma { "," } else { "" };
+                    let suffix = match inline_comment {
+                        Some(c) if !c.is_empty() => format!(" // {c}"),
+                        _ => String::new(),
+                    };
+                    out_lines.push(format!("{lhs}: {formatted}{comma}{suffix}"));
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(line.to_string());
+        i += 1;
+    }
+
+    let mut result = out_lines.join("\n");
+    if raw.ends_with('\n') {
+        result.push('\n');
+    }
+    Ok(result)
 }
 
 fn set_json_path(node: &mut serde_json::Value, parts: &[&str], value: serde_json::Value) {
@@ -476,6 +820,16 @@ fn parse_properties_entries(raw: &str, colon_sep: bool) -> Vec<ConfigEntry> {
         }
         if let Some((k, v)) = trimmed.split_once(sep) {
             let key = k.trim().to_string();
+            let (val_part, inline) = if let Some((vp, c)) = v.split_once('#') {
+                (vp, Some(c.trim().to_string()))
+            } else {
+                (v, None)
+            };
+            if let Some(ic) = inline {
+                if !ic.is_empty() {
+                    pending_comments.push(ic);
+                }
+            }
             let comment = if pending_comments.is_empty() {
                 None
             } else {
@@ -483,12 +837,16 @@ fn parse_properties_entries(raw: &str, colon_sep: bool) -> Vec<ConfigEntry> {
                 pending_comments.clear();
                 Some(joined)
             };
+            let constraints = comment
+                .as_deref()
+                .and_then(parse_constraints_from_comment);
             out.push(ConfigEntry {
                 path: key.clone(),
                 section: String::new(),
                 key,
-                value: infer_scalar(v),
+                value: infer_scalar(val_part),
                 comment,
+                constraints,
             });
         } else {
             pending_comments.clear();
@@ -508,10 +866,14 @@ fn apply_properties_edits(raw: &str, entries: &[ConfigEntry], colon_sep: bool) -
     for line in raw.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('#') && !trimmed.starts_with("//") {
-            if let Some((k, _)) = trimmed.split_once(sep) {
+            if let Some((k, v)) = trimmed.split_once(sep) {
                 let key = k.trim();
                 if let Some(new_val) = map.get(key) {
-                    lines.push(format!("{key}{sep}{}", format_scalar(new_val)));
+                    let suffix = v
+                        .split_once('#')
+                        .map(|(_, c)| format!(" # {}", c.trim()))
+                        .unwrap_or_default();
+                    lines.push(format!("{key}{sep}{}{suffix}", format_scalar(new_val)));
                     continue;
                 }
             }
@@ -524,15 +886,19 @@ fn apply_properties_edits(raw: &str, entries: &[ConfigEntry], colon_sep: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::init_pack;
+    use crate::model::ModLoader;
+    use crate::snapshot::list_snapshots;
     use tempfile::tempdir;
 
     #[test]
-    fn parses_and_saves_toml_and_properties() {
+    fn parses_constraints_preserves_comments_and_creates_snapshot() {
         let dir = tempdir().unwrap();
+        init_pack(dir.path(), "CfgTest", "1.21.1", ModLoader::Fabric).unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::write(
             dir.path().join("config/demo.toml"),
-            "[general]\n# Enable fancy particles\nparticles = true\nmaxCount = 42\n",
+            "[general]\n# Enable fancy particles\nparticles = true # inline note\n# Max particles\n# Range: 0 ~ 100\nmaxCount = 42\n# Mode\n# Allowed Values: LOW, MEDIUM, HIGH\nquality = \"HIGH\"\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("options.txt"), "renderDistance:12\nfullscreen:false\n")
@@ -542,27 +908,56 @@ mod tests {
         assert_eq!(files.len(), 2);
 
         let mut parsed = parse_config_file(dir.path(), "config/demo.toml").unwrap();
-        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries.len(), 3);
+
         let particles = parsed
             .entries
             .iter_mut()
             .find(|e| e.key == "particles")
             .unwrap();
         assert_eq!(particles.value, ConfigValue::Bool(true));
-        assert_eq!(
-            particles.comment.as_deref(),
-            Some("Enable fancy particles")
-        );
+        assert!(particles
+            .comment
+            .as_deref()
+            .unwrap()
+            .contains("inline note"));
 
-        particles.value = ConfigValue::Bool(false);
-        save_config_entries(dir.path(), "config/demo.toml", &parsed.entries).unwrap();
-        let reloaded = parse_config_file(dir.path(), "config/demo.toml").unwrap();
-        let reloaded_particles = reloaded
+        let max_count = parsed
             .entries
             .iter()
+            .find(|e| e.key == "maxCount")
+            .unwrap();
+        let c = max_count.constraints.as_ref().unwrap();
+        assert_eq!(c.min, Some(0.0));
+        assert_eq!(c.max, Some(100.0));
+
+        let quality = parsed
+            .entries
+            .iter()
+            .find(|e| e.key == "quality")
+            .unwrap();
+        assert_eq!(
+            quality.constraints.as_ref().unwrap().allowed_values,
+            vec!["LOW", "MEDIUM", "HIGH"]
+        );
+
+        let particles_mut = parsed
+            .entries
+            .iter_mut()
             .find(|e| e.key == "particles")
             .unwrap();
-        assert_eq!(reloaded_particles.value, ConfigValue::Bool(false));
+        particles_mut.value = ConfigValue::Bool(false);
+        save_config_entries(dir.path(), "config/demo.toml", &parsed.entries).unwrap();
+
+        // Verify original comments and inline comments are preserved
+        let raw_after = read_workspace_file(dir.path(), "config/demo.toml").unwrap();
+        assert!(raw_after.contains("# Enable fancy particles"));
+        assert!(raw_after.contains("particles = false # inline note"));
+        assert!(raw_after.contains("# Range: 0 ~ 100"));
+
+        // Verify pre-edit snapshot was automatically created
+        let snaps = list_snapshots(dir.path()).unwrap();
+        assert!(!snaps.is_empty());
 
         let mut opts = parse_config_file(dir.path(), "options.txt").unwrap();
         assert_eq!(opts.entries[0].value, ConfigValue::Int(12));

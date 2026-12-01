@@ -1,5 +1,6 @@
+use crate::cache_db::CacheIndex;
 use crate::error::Result;
-use crate::manifest::{LockedMod, PackLock, PackManifest, PackModEntry, init_pack};
+use crate::manifest::{init_pack, sha256_hex, LockedMod, PackLock, PackManifest, PackModEntry};
 use crate::model::{ModLoader, Platform, Side};
 use crate::modrinth::ModrinthClient;
 use serde::{Deserialize, Serialize};
@@ -36,8 +37,8 @@ pub async fn adopt_workspace(
         });
     }
 
-    // Collect (sha1, filename, enabled, size)
-    let mut scanned: Vec<(String, String, bool, u64)> = Vec::new();
+    // Collect (sha1, sha256, filename, enabled, size)
+    let mut scanned: Vec<(String, String, String, bool, u64)> = Vec::new();
     for entry in std::fs::read_dir(&mods_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -60,10 +61,11 @@ pub async fn adopt_workspace(
         let size = bytes.len() as u64;
         let digest = Sha1::digest(&bytes);
         let sha1: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        scanned.push((sha1, base_filename, enabled, size));
+        let sha256 = sha256_hex(&bytes);
+        scanned.push((sha1, sha256, base_filename, enabled, size));
     }
 
-    let hashes: Vec<String> = scanned.iter().map(|(h, _, _, _)| h.clone()).collect();
+    let hashes: Vec<String> = scanned.iter().map(|(h, _, _, _, _)| h.clone()).collect();
     let client = ModrinthClient::new();
     let versions_by_hash = client.get_versions_by_hashes(&hashes).await?;
 
@@ -74,10 +76,11 @@ pub async fn adopt_workspace(
     let projects = client.get_projects(&project_ids).await?;
     let proj_map: HashMap<String, _> = projects.into_iter().map(|p| (p.id.clone(), p)).collect();
 
+    let cache_idx = CacheIndex::open_default();
     let mut adopted_count = 0usize;
     let mut unrecognized_files = Vec::new();
 
-    for (sha1, filename, enabled, size) in scanned {
+    for (sha1, sha256, filename, enabled, size) in scanned {
         if let Some(ver) = versions_by_hash.get(&sha1) {
             let proj = proj_map.get(&ver.project_id);
             let name = proj
@@ -86,6 +89,28 @@ pub async fn adopt_workspace(
             let slug = proj
                 .map(|p| p.slug.clone())
                 .unwrap_or_else(|| ver.project_id.clone());
+
+            if let Some(idx) = &cache_idx {
+                let _ = idx.record_artifact(
+                    &sha1,
+                    &sha256,
+                    &filename,
+                    &ver.project_id,
+                    "modrinth",
+                    size,
+                );
+                let jar_path = if enabled {
+                    mods_dir.join(&filename)
+                } else {
+                    mods_dir.join(format!("{filename}.disabled"))
+                };
+                let _ = idx.index_jar_packages(
+                    &jar_path,
+                    &slug,
+                    &name,
+                    &format!("mods/{slug}.pw.toml"),
+                );
+            }
 
             if !manifest.mods.iter().any(|m| m.project_id == ver.project_id) {
                 manifest.mods.push(PackModEntry {
@@ -125,6 +150,7 @@ pub async fn adopt_workspace(
                     url: file.map(|f| f.url.clone()).unwrap_or_default(),
                     size,
                     sha1: Some(sha1),
+                    sha256: Some(sha256),
                     sha512: file.and_then(|f| f.sha512.clone()),
                     required_by: Vec::new(),
                 });

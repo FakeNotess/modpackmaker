@@ -1,5 +1,11 @@
 use crate::error::{CoreError, Result};
 use crate::java::detect_java_installations;
+use crate::manifest::PackManifest;
+use crate::server_runner::{
+    cleanup_runner_temp_files, ensure_java_for_mc, ensure_kubejs_in_runner_mods,
+    ensure_managed_server,
+};
+use crate::snapshot::create_snapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -38,10 +44,16 @@ pub struct GearEntry {
     pub dps: Option<f64>,
     pub armor: Option<f64>,
     pub toughness: Option<f64>,
+    #[serde(default)]
+    pub knockback_resistance: Option<f64>,
     pub durability: Option<u32>,
     pub stat_source: String,
     pub outlier_level: String, // "normal" | "high" | "extreme" | "unknown"
     pub outlier_reason: Option<String>,
+    #[serde(default)]
+    pub z_score: Option<f64>,
+    #[serde(default)]
+    pub pct_vs_netherite: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +101,7 @@ struct DumpGearItem {
     attack_speed: Option<f64>,
     armor: Option<f64>,
     toughness: Option<f64>,
+    knockback_resistance: Option<f64>,
     durability: Option<u32>,
 }
 
@@ -189,11 +202,20 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
         );
     }
 
-    // 4. Scan runtime stat dump if user ran /modpackstudio_dump_gear in-game
-    let dump_path = workspace_dir
+    // 4. Scan runtime stat dump from `.studio/dumps/gear_stats.json` (preferred) or legacy `kubejs/exported/modpack_studio_gear.json`
+    let studio_dump_path = workspace_dir
+        .join(".studio")
+        .join("dumps")
+        .join("gear_stats.json");
+    let legacy_dump_path = workspace_dir
         .join("kubejs")
         .join("exported")
         .join("modpack_studio_gear.json");
+    let dump_path = if studio_dump_path.is_file() {
+        studio_dump_path
+    } else {
+        legacy_dump_path
+    };
     let has_runtime_dump = dump_path.is_file();
     if has_runtime_dump {
         if let Ok(raw) = fs::read_to_string(&dump_path) {
@@ -220,10 +242,13 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
                         dps: None,
                         armor: None,
                         toughness: None,
+                        knockback_resistance: None,
                         durability: None,
                         stat_source: "kubejs_dump".to_string(),
                         outlier_level: "unknown".to_string(),
                         outlier_reason: None,
+                        z_score: None,
+                        pct_vs_netherite: None,
                     });
                     if d.attack_damage.is_some() {
                         entry.attack_damage = d.attack_damage;
@@ -237,6 +262,9 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
                     if d.toughness.is_some() {
                         entry.toughness = d.toughness;
                     }
+                    if d.knockback_resistance.is_some() {
+                        entry.knockback_resistance = d.knockback_resistance;
+                    }
                     if d.durability.is_some() {
                         entry.durability = d.durability;
                     }
@@ -246,11 +274,20 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
         }
     }
 
-    // 4b. Scan runtime damage type dump if exported by headless dump
-    let dt_dump_path = workspace_dir
+    // 4b. Scan runtime damage type dump from `.studio/dumps/damage_types.json` (preferred) or legacy path
+    let studio_dt_path = workspace_dir
+        .join(".studio")
+        .join("dumps")
+        .join("damage_types.json");
+    let legacy_dt_path = workspace_dir
         .join("kubejs")
         .join("exported")
         .join("modpack_studio_damage_types.json");
+    let dt_dump_path = if studio_dt_path.is_file() {
+        studio_dt_path
+    } else {
+        legacy_dt_path
+    };
     if dt_dump_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&dt_dump_path) {
             if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
@@ -284,7 +321,21 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
         }
     }
 
-    // Flag OP outliers against Netherite baseline
+    // Compute population stats for Z-score calculation (weapon DPS/damage & armor)
+    let weapon_vals: Vec<f64> = gear_map
+        .values()
+        .filter(|e| e.kind == "weapon")
+        .filter_map(|e| e.dps.or(e.attack_damage))
+        .collect();
+    let armor_vals: Vec<f64> = gear_map
+        .values()
+        .filter(|e| e.kind == "armor")
+        .filter_map(|e| e.armor)
+        .collect();
+    let (w_mean, w_std) = mean_and_std(&weapon_vals);
+    let (a_mean, a_std) = mean_and_std(&armor_vals);
+
+    // Flag OP outliers against Netherite baseline + attach Z-score and % delta
     let mut stats_with_numbers = 0usize;
     let mut outlier_count = 0usize;
     for entry in gear_map.values_mut() {
@@ -293,6 +344,28 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
             || entry.toughness.is_some();
         if has_num {
             stats_with_numbers += 1;
+        }
+        if entry.kind == "weapon" {
+            if let Some(val) = entry.dps.or(entry.attack_damage) {
+                if w_std > 0.001 {
+                    entry.z_score = Some(((val - w_mean) / w_std * 100.0).round() / 100.0);
+                }
+                let baseline = if entry.dps.is_some() { 12.8 } else { 8.0 };
+                entry.pct_vs_netherite =
+                    Some((((val - baseline) / baseline) * 1000.0).round() / 10.0);
+            }
+        } else if let Some(arm) = entry.armor {
+            if a_std > 0.001 {
+                entry.z_score = Some(((arm - a_mean) / a_std * 100.0).round() / 100.0);
+            }
+            let baseline = match entry.slot.as_str() {
+                "chestplate" => 8.0,
+                "leggings" => 6.0,
+                "helmet" | "boots" => 3.0,
+                _ => 5.0,
+            };
+            entry.pct_vs_netherite =
+                Some((((arm - baseline) / baseline) * 1000.0).round() / 10.0);
         }
         if entry.stat_source == "vanilla_baseline" {
             entry.outlier_level = "normal".to_string();
@@ -383,10 +456,11 @@ pub fn scan_balance_audit(workspace_dir: &Path) -> BalanceAuditReport {
     }
 }
 
-/// Writes a KubeJS server script that adds `/modpackstudio_dump_gear` in-game AND supports
-/// one-shot automatic headless dumping when `kubejs/exported/modpack_studio_autodump.json` exists.
+/// Writes a KubeJS server script (`kubejs/server_scripts/__studio_audit_dump.js`) that adds
+/// `/modpackstudio_dump_gear` in-game AND supports one-shot automatic headless dumping
+/// into `.studio/dumps/gear_stats.json` and `.studio/dumps/damage_types.json`, stopping the server cleanly.
 pub fn write_kubejs_gear_dumper(workspace_dir: &Path) -> Result<String> {
-    let rel = "kubejs/server_scripts/modpack_studio_dump_gear.js";
+    let rel = "kubejs/server_scripts/__studio_audit_dump.js";
     let target = workspace_dir.join(rel);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -405,6 +479,7 @@ function modpackStudioCollectAndWrite(server) {
       const attackDamage = typeof item.attackDamage === 'number' ? item.attackDamage : null;
       const defense = typeof item.defense === 'number' ? item.defense : null;
       const toughness = typeof item.toughness === 'number' ? item.toughness : null;
+      const knockbackResistance = typeof item.knockbackResistance === 'number' ? item.knockbackResistance : null;
       if (attackDamage !== null && attackDamage > 0) {
         out.push({
           item_id: String(id),
@@ -421,11 +496,13 @@ function modpackStudioCollectAndWrite(server) {
           kind: 'armor',
           armor: defense,
           toughness: toughness || 0,
+          knockback_resistance: knockbackResistance || 0,
           durability: maxDamage > 0 ? maxDamage : null
         });
       }
     } catch (e) {}
   });
+  JsonIO.write('.studio/dumps/gear_stats.json', out);
   JsonIO.write('kubejs/exported/modpack_studio_gear.json', out);
 
   // Best-effort runtime damage type registry export
@@ -442,6 +519,7 @@ function modpackStudioCollectAndWrite(server) {
     }
   } catch (e) {}
   if (dtIds.length > 0) {
+    JsonIO.write('.studio/dumps/damage_types.json', dtIds);
     JsonIO.write('kubejs/exported/modpack_studio_damage_types.json', dtIds);
   }
   return { gearCount: out.length, damageCount: dtIds.length };
@@ -469,6 +547,13 @@ ServerEvents.loaded(event => {
     if (marker && marker.run) {
       const res = modpackStudioCollectAndWrite(event.server);
       console.info('[MODPACK_STUDIO_DUMP_COMPLETE] gear=' + res.gearCount + ' damage=' + res.damageCount);
+      try {
+        if (event.server && typeof event.server.stop === 'function') {
+          event.server.stop();
+        } else if (event.server && typeof event.server.halt === 'function') {
+          event.server.halt(false);
+        }
+      } catch (e) {}
     }
   } catch (e) {}
 });
@@ -596,6 +681,194 @@ pub fn run_headless_gear_dump(
     })
 }
 
+/// Fully automatic 1-click headless gear & damage type dump:
+/// 1. Ensures matching Java runtime (auto-downloads Eclipse Temurin if missing)
+/// 2. Downloads & caches the pack's Fabric/NeoForge/Forge/Quilt server JAR in an isolated runner dir
+/// 3. Links the pack's enabled mods + auto-adds KubeJS (only inside the isolated runner if absent)
+/// 4. Boots headless silently (`CREATE_NO_WINDOW`), dumps gear & damage types, stops server,
+///    and copies exported JSON back into `<workspace>/kubejs/exported/`.
+pub async fn run_auto_headless_gear_dump(
+    workspace_dir: &Path,
+    preferred_java: Option<&str>,
+    timeout_secs: u64,
+) -> Result<HeadlessDumpResult> {
+    let manifest = PackManifest::load(workspace_dir)?;
+    let java_bin = ensure_java_for_mc(&manifest.mc_version, preferred_java).await?;
+    let prepared = ensure_managed_server(&manifest.mc_version, manifest.loader, &java_bin).await?;
+
+    // Sync pack's enabled mods/*.jar into isolated runner mods/ (never modifies user's mods/)
+    let runner_mods = prepared.runner_dir.join("mods");
+    if runner_mods.exists() {
+        let _ = fs::remove_dir_all(&runner_mods);
+    }
+    fs::create_dir_all(&runner_mods)?;
+
+    let user_mods = workspace_dir.join("mods");
+    if let Ok(entries) = fs::read_dir(&user_mods) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_jar = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("jar"))
+                .unwrap_or(false);
+            if !is_jar {
+                continue;
+            }
+            let dest = runner_mods.join(entry.file_name());
+            if fs::hard_link(&p, &dest).is_err() {
+                let _ = fs::copy(&p, &dest);
+            }
+        }
+    }
+
+    // Auto-ensure KubeJS + deps inside the isolated runner mods/
+    ensure_kubejs_in_runner_mods(&runner_mods, &manifest.mc_version, manifest.loader).await?;
+
+    // Copy user's config/ into runner so config-driven weapon/armor tweaks are reflected
+    let user_config = workspace_dir.join("config");
+    let runner_config = prepared.runner_dir.join("config");
+    if user_config.is_dir() {
+        let _ = copy_dir_recursive(&user_config, &runner_config);
+    }
+
+    // Write one-shot dump script + trigger marker inside isolated runner
+    write_kubejs_gear_dumper(&prepared.runner_dir)?;
+    let runner_exported = prepared.runner_dir.join("kubejs").join("exported");
+    fs::create_dir_all(&runner_exported)?;
+    let marker_path = runner_exported.join("modpack_studio_autodump.json");
+    fs::write(&marker_path, r#"{"run":true}"#)?;
+
+    let workspace_owned = workspace_dir.to_path_buf();
+    let runner_dir = prepared.runner_dir.clone();
+    let launch_args = prepared.launch_args.clone();
+    let java_owned = prepared.java_bin.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        let mut cmd = Command::new(&java_owned);
+        cmd.args(&launch_args)
+            .current_dir(&runner_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&marker_path);
+                return Err(e.into());
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let mut saw_dump_marker = false;
+        let mut saw_server_done = false;
+        let mut reason =
+            "Managed headless server exited before completing dump.".to_string();
+
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if line.contains("[MODPACK_STUDIO_DUMP_COMPLETE]") {
+                    saw_dump_marker = true;
+                    reason = "Automatic 1-click headless dump completed cleanly.".to_string();
+                    let _ = child.kill();
+                    break;
+                }
+                if line.contains("Done (") && line.contains("For help, type") {
+                    saw_server_done = true;
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = child.kill();
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(timeout_secs) {
+                    reason = format!(
+                        "Timed out after {timeout_secs}s waiting for managed server dump."
+                    );
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+
+        let _ = child.wait();
+        let _ = fs::remove_file(&marker_path);
+
+        // Copy exported JSON back into user's workspace (`.studio/dumps/` + legacy `kubejs/exported/`)
+        let ws_dumps = workspace_owned.join(".studio").join("dumps");
+        let _ = fs::create_dir_all(&ws_dumps);
+        let ws_exported = workspace_owned.join("kubejs").join("exported");
+        let _ = fs::create_dir_all(&ws_exported);
+        let mut dumped_gear_count = 0usize;
+        let mut dumped_damage_types = 0usize;
+
+        let runner_gear = runner_dir.join(".studio").join("dumps").join("gear_stats.json");
+        let runner_gear = if runner_gear.is_file() {
+            runner_gear
+        } else {
+            runner_exported.join("modpack_studio_gear.json")
+        };
+        if runner_gear.is_file() {
+            let _ = fs::copy(&runner_gear, ws_dumps.join("gear_stats.json"));
+            let _ = fs::copy(&runner_gear, ws_exported.join("modpack_studio_gear.json"));
+            dumped_gear_count = fs::read_to_string(&runner_gear)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+        }
+        let runner_dt = runner_dir.join(".studio").join("dumps").join("damage_types.json");
+        let runner_dt = if runner_dt.is_file() {
+            runner_dt
+        } else {
+            runner_exported.join("modpack_studio_damage_types.json")
+        };
+        if runner_dt.is_file() {
+            let _ = fs::copy(&runner_dt, ws_dumps.join("damage_types.json"));
+            let _ = fs::copy(
+                &runner_dt,
+                ws_exported.join("modpack_studio_damage_types.json"),
+            );
+            dumped_damage_types = fs::read_to_string(&runner_dt)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+        }
+
+        let success = saw_dump_marker || (saw_server_done && dumped_gear_count > 0);
+        cleanup_runner_temp_files(&runner_dir);
+        let report = scan_balance_audit(&workspace_owned);
+        Ok(HeadlessDumpResult {
+            success,
+            duration_secs: start.elapsed().as_secs(),
+            dumped_gear_count,
+            dumped_damage_types,
+            reason,
+            report,
+        })
+    })
+    .await
+    .map_err(|e| CoreError::Other(e.to_string()))?
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            let _ = fs::copy(&p, &target);
+        }
+    }
+    Ok(())
+}
+
 /// Generates a unified damage type tag JSON (and optional KubeJS normalization script)
 /// so multiple overlapping elemental damage types can be handled as one canonical family.
 pub fn write_damage_type_unification(
@@ -609,9 +882,8 @@ pub fn write_damage_type_unification(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    let tag_rel = format!(
-        "kubejs/data/modpack_studio/tags/damage_type/is_{clean_family}.json"
-    );
+    let _ = create_snapshot(workspace_dir, &format!("pre_unify_{clean_family}"));
+    let tag_rel = format!("kubejs/data/c/tags/damage_type/{clean_family}.json");
     let tag_path = workspace_dir.join(&tag_rel);
     if let Some(parent) = tag_path.parent() {
         fs::create_dir_all(parent)?;
@@ -679,7 +951,8 @@ pub fn write_gear_balance_patch(
     toughness: Option<f64>,
     durability: Option<u32>,
 ) -> Result<String> {
-    let rel = "kubejs/startup_scripts/balance_gear.js";
+    let _ = create_snapshot(workspace_dir, "pre_balance_patch");
+    let rel = "kubejs/server_scripts/balance_gear_overrides.js";
     let target = workspace_dir.join(rel);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -806,10 +1079,13 @@ fn scan_zip_archive(
                         dps: None,
                         armor: None,
                         toughness: None,
+                        knockback_resistance: None,
                         durability: None,
                         stat_source: "tag_discovery".to_string(),
                         outlier_level: "unknown".to_string(),
                         outlier_reason: None,
+                        z_score: None,
+                        pct_vs_netherite: None,
                     });
                 }
             }
@@ -1056,10 +1332,13 @@ fn parse_gear_tag_json(
             dps: None,
             armor: None,
             toughness: None,
+            knockback_resistance: None,
             durability: None,
             stat_source: "tag_discovery".to_string(),
             outlier_level: "unknown".to_string(),
             outlier_reason: None,
+            z_score: None,
+            pct_vs_netherite: None,
         });
     }
 }
@@ -1144,10 +1423,13 @@ fn parse_recipe_components(
         dps: None,
         armor: None,
         toughness: None,
+        knockback_resistance: None,
         durability: None,
         stat_source: "recipe_component".to_string(),
         outlier_level: "unknown".to_string(),
         outlier_reason: None,
+        z_score: None,
+        pct_vs_netherite: None,
     });
     if dmg.is_some() {
         entry.attack_damage = dmg;
@@ -1193,13 +1475,26 @@ fn seed_vanilla_baselines(gear_map: &mut BTreeMap<String, GearEntry>) {
                 dps: None,
                 armor: arm,
                 toughness: tough,
+                knockback_resistance: None,
                 durability: dur,
                 stat_source: "vanilla_baseline".to_string(),
                 outlier_level: "normal".to_string(),
                 outlier_reason: None,
+                z_score: None,
+                pct_vs_netherite: None,
             },
         );
     }
+}
+
+fn mean_and_std(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    (mean, var.sqrt())
 }
 
 fn evaluate_outlier(entry: &GearEntry) -> (&'static str, Option<String>) {

@@ -163,6 +163,7 @@ async fn import_mrpack(
                 url,
                 size,
                 sha1,
+                sha256: None,
                 sha512,
                 required_by: Vec::new(),
             });

@@ -32,6 +32,21 @@ interface ParsedLog {
   lines: LogLine[];
 }
 
+interface Tier1ForensicsReport {
+  log_path: string;
+  signature: string;
+  summary: string;
+  exception_class: string | null;
+  exception_message: string | null;
+  first_blamed_frame: string | null;
+  culprit_mod: string | null;
+  culprit_pw_toml: string | null;
+  confidence: string;
+  implicated_file: string | null;
+  implicated_line: number | null;
+  mixin_target_class: string | null;
+}
+
 type usizeLike = number;
 
 interface CommandOutput {
@@ -78,9 +93,11 @@ export function BottomPanel({
   const [logFiles, setLogFiles] = useState<LogFileInfo[]>([]);
   const [selectedLog, setSelectedLog] = useState<string>("");
   const [parsedLog, setParsedLog] = useState<ParsedLog | null>(null);
+  const [culpritReport, setCulpritReport] = useState<Tier1ForensicsReport | null>(null);
   const [logLevelFilter, setLogLevelFilter] = useState<string>("all");
   const [logSearch, setLogSearch] = useState("");
   const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const logFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Terminal state
   const [cmdInput, setCmdInput] = useState("");
@@ -116,8 +133,44 @@ export function BottomPanel({
         maxLines: 1500,
       });
       setParsedLog(data);
+      invoke<Tier1ForensicsReport>("forensics_parse_log_cmd", {
+        path: workspacePath,
+        logPath: relPath,
+      })
+        .then(setCulpritReport)
+        .catch(() => setCulpritReport(null));
     } catch (err) {
       onStatus(`Failed to read ${relPath}: ${err}`);
+    }
+  }
+
+  async function importDroppedLog(file: File) {
+    try {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).slice(-1500).map((t, idx) => ({
+        line_number: idx + 1,
+        level: t.includes("ERROR") || t.includes("FATAL")
+          ? "error"
+          : t.includes("WARN")
+            ? "warn"
+            : "info",
+        text: t,
+      }));
+      setParsedLog({
+        relative_path: file.name,
+        total_lines: lines.length,
+        truncated: false,
+        lines,
+      });
+      const report = await invoke<Tier1ForensicsReport>("forensics_parse_text_cmd", {
+        path: workspacePath,
+        displayName: file.name,
+        rawText: text,
+      });
+      setCulpritReport(report);
+      onStatus(`Analyzed imported log: ${file.name}`);
+    } catch (err) {
+      onStatus(`Failed to analyze log: ${err}`);
     }
   }
 
@@ -165,7 +218,7 @@ export function BottomPanel({
 
     const id = nextIdRef.current++;
     setEntries((prev) => [
-      ...prev,
+      ...prev.slice(-39),
       { id, command: cmd, stdout: "", stderr: "", exitCode: null, running: true },
     ]);
     setHistory((prev) => [cmd, ...prev.slice(0, 49)]);
@@ -177,13 +230,16 @@ export function BottomPanel({
         path: workspacePath,
         command: cmd,
       });
+      const MAX_OUT = 65_536;
+      const trimOut = (s: string) =>
+        s.length > MAX_OUT ? `…(truncated)\n${s.slice(-MAX_OUT)}` : s;
       setEntries((prev) =>
         prev.map((e) =>
           e.id === id
             ? {
                 ...e,
-                stdout: res.stdout,
-                stderr: res.stderr,
+                stdout: trimOut(res.stdout),
+                stderr: trimOut(res.stderr),
                 exitCode: res.exit_code,
                 running: false,
               }
@@ -301,7 +357,15 @@ export function BottomPanel({
 
       {/* LOG VIEWER TAB */}
       {activeTab === "logs" && (
-        <div className="flex-1 flex flex-col min-h-0">
+        <div
+          className="flex-1 flex flex-col min-h-0"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const f = e.dataTransfer.files?.[0];
+            if (f) importDroppedLog(f);
+          }}
+        >
           <div className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-well)] flex flex-wrap items-center gap-2 text-xs">
             <select
               aria-label="Select log or crash report"
@@ -320,6 +384,25 @@ export function BottomPanel({
                 ))
               )}
             </select>
+
+            <input
+              ref={logFileInputRef}
+              type="file"
+              accept=".log,.txt"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) importDroppedLog(f);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => logFileInputRef.current?.click()}
+              className="px-2 py-1 rounded border border-[var(--border)] hover:bg-[var(--surface-2)] text-[var(--ink-2)]"
+              title="Drop or import an external latest.log or crash report for Tier 1 analysis"
+            >
+              + Import / Drop Log
+            </button>
 
             <button
               type="button"
@@ -407,6 +490,47 @@ export function BottomPanel({
               </>
             )}
           </div>
+
+          {/* Pinned Tier 1 Culprit Attribution Banner */}
+          {culpritReport && culpritReport.signature !== "unknown" && (
+            <div className="px-3 py-2 border-b border-[var(--danger-line)] bg-[var(--danger-soft)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-[var(--danger)] font-mono text-[10px] uppercase font-bold">
+                    {culpritReport.signature.replace("_", " ")}
+                  </span>
+                  {culpritReport.culprit_mod && (
+                    <span className="font-mono font-semibold text-[var(--ink)]">
+                      Culprit: {culpritReport.culprit_mod} ({culpritReport.confidence})
+                    </span>
+                  )}
+                  {culpritReport.implicated_file && (
+                    <span className="font-mono text-[11px] text-[var(--muted)]">
+                      {culpritReport.implicated_file}
+                      {culpritReport.implicated_line ? `:${culpritReport.implicated_line}` : ""}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--ink-2)] truncate">
+                  {culpritReport.summary}
+                  {culpritReport.mixin_target_class
+                    ? ` (Target: ${culpritReport.mixin_target_class})`
+                    : ""}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {culpritReport.culprit_mod && onDisableMod && (
+                  <button
+                    type="button"
+                    onClick={() => onDisableMod(culpritReport.culprit_mod!)}
+                    className="px-2.5 py-1 rounded border border-[var(--danger-line)] bg-[var(--surface)] text-[var(--danger)] hover:bg-red-500/20 font-medium text-[11px]"
+                  >
+                    Disable {culpritReport.culprit_mod}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           <div
             ref={logContainerRef}

@@ -109,12 +109,22 @@ export const BalanceWorkbench = memo(function BalanceWorkbench({
   const [dumpJarPath, setDumpJarPath] = useState(defaultServerJar);
   const [dumpJavaPath, setDumpJavaPath] = useState("");
   const [dumpRunning, setDumpRunning] = useState(false);
+  const [dumpElapsed, setDumpElapsed] = useState(0);
 
   useEffect(() => {
     if (defaultServerJar && !dumpJarPath) {
       setDumpJarPath(defaultServerJar);
     }
   }, [defaultServerJar]);
+
+  useEffect(() => {
+    if (!dumpRunning) {
+      setDumpElapsed(0);
+      return;
+    }
+    const id = window.setInterval(() => setDumpElapsed((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [dumpRunning]);
 
   // Gear filters
   const [gearSearch, setGearSearch] = useState("");
@@ -285,6 +295,37 @@ export const BalanceWorkbench = memo(function BalanceWorkbench({
     }
   }
 
+  async function handleRunAutoDumpOneClick() {
+    setDumpRunning(true);
+    onNotify(
+      "info",
+      "Preparing isolated server (downloading Java/server JAR/KubeJS if needed) and dumping all modded gear & damage types…"
+    );
+    try {
+      const res = await invoke<HeadlessDumpResult>(
+        "run_auto_headless_gear_dump_cmd",
+        {
+          path: workspacePath,
+          javaBin: dumpJavaPath.trim() || null,
+          timeoutSecs: 240,
+        }
+      );
+      setReport(res.report);
+      if (res.success) {
+        onNotify(
+          "success",
+          `Auto-dump complete in ${res.duration_secs}s: ${res.dumped_gear_count} gear items, ${res.dumped_damage_types} damage types.`
+        );
+      } else {
+        onNotify("error", `${res.reason} (${res.duration_secs}s)`);
+      }
+    } catch (err) {
+      onNotify("error", `Auto-dump failed: ${err}`);
+    } finally {
+      setDumpRunning(false);
+    }
+  }
+
   async function handleRunHeadlessDump() {
     if (!dumpJarPath.trim()) {
       await handlePickDumpJar();
@@ -358,12 +399,25 @@ export const BalanceWorkbench = memo(function BalanceWorkbench({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setDumpOpen((v) => !v)}
-            title="Silently boot headless server in background to dump exact stats for all modded tools, armor, and damage types"
-            className="btn-tactile px-2.5 py-1.5 text-[11px] font-medium rounded-[3px] border border-[var(--accent-line)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[var(--accent)] inline-flex items-center gap-1.5"
+            disabled={dumpRunning}
+            onClick={handleRunAutoDumpOneClick}
+            title="1-Click: automatically downloads Java + server JAR + KubeJS into an isolated runner, boots silently, dumps every modded weapon/tool/armor/damage type, and refreshes this table"
+            className="btn-tactile px-3 py-1.5 text-[11px] font-semibold rounded-[3px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] inline-flex items-center gap-1.5 disabled:opacity-50"
           >
             <Play className="w-3 h-3" />
-            <span>{dumpRunning ? "Dumping…" : "Auto-Dump (Headless)"}</span>
+            <span>
+              {dumpRunning
+                ? `Auto-Dumping (${dumpElapsed}s)…`
+                : "Auto-Dump Stats (1-Click)"}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDumpOpen((v) => !v)}
+            title="Use a custom server .jar or Java runtime"
+            className="btn-tactile px-2.5 py-1.5 text-[11px] font-medium rounded-[3px] border border-[var(--border-strong)] bg-[var(--bg-well)] hover:bg-[var(--surface-hover)] text-[var(--ink-2)]"
+          >
+            Custom JAR
           </button>
           <button
             type="button"
@@ -372,16 +426,16 @@ export const BalanceWorkbench = memo(function BalanceWorkbench({
             className="btn-tactile px-2.5 py-1.5 text-[11px] font-medium rounded-[3px] border border-[var(--border-strong)] bg-[var(--bg-well)] hover:bg-[var(--surface-hover)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5 text-[var(--muted)]" />
-            <span>Install Script</span>
+            <span>Script</span>
           </button>
           <button
             type="button"
             onClick={runScan}
             disabled={loading}
-            className="btn-tactile px-3 py-1.5 text-[11px] font-semibold rounded-[3px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] inline-flex items-center gap-1.5 disabled:opacity-50"
+            className="btn-tactile px-2.5 py-1.5 text-[11px] font-medium rounded-[3px] border border-[var(--border-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--ink)] inline-flex items-center gap-1.5 disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>{loading ? "Scanning…" : "Rescan Pack"}</span>
+            <span>{loading ? "Scanning…" : "Rescan"}</span>
           </button>
         </div>
       </div>
@@ -617,9 +671,8 @@ export const BalanceWorkbench = memo(function BalanceWorkbench({
           {report && !report.has_runtime_dump && (
             <div className="px-5 py-2 border-b border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] flex items-center justify-between gap-3">
               <span>
-                Static scan reads 1.21+ recipe components, item tags, and JAR models. For exact numeric stats on Java-coded modded gear, click{" "}
-                <strong className="text-[var(--ink)]">Install KubeJS Stat Dumper</strong> and run{" "}
-                <code className="text-[var(--accent)]">/modpackstudio_dump_gear</code> in-game.
+                Static scan reads 1.21+ recipe components, item tags, and JAR models. Click{" "}
+                <strong className="text-[var(--ink)]">Auto-Dump Stats (1-Click)</strong> above to automatically download an isolated server runner and extract exact runtime stats for every modded weapon, tool, armor piece, and damage type.
               </span>
             </div>
           )}

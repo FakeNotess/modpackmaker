@@ -79,7 +79,7 @@ pub fn diagnose_workspace(workspace_dir: &Path) -> Vec<DiagnosticItem> {
                     if !still_needed {
                         items.push(DiagnosticItem {
                             severity: Severity::Info,
-                            source: "pack.lock".to_string(),
+                            source: "index.toml".to_string(),
                             message: format!(
                                 "Orphaned dependency library: `{}` ({})",
                                 lm.name, lm.filename

@@ -1,6 +1,8 @@
 use crate::curseforge::CurseForgeClient;
 use crate::error::{CoreError, Result};
-use crate::manifest::{LockedMod, PackLock, PackManifest, PackModEntry};
+use crate::manifest::{
+    sha256_hex, write_packwiz_asset_metafile, LockedMod, PackLock, PackManifest, PackModEntry,
+};
 use crate::model::{DependencyKind, Platform, ProjectVersion, Side};
 use crate::modrinth::ModrinthClient;
 use reqwest::Client;
@@ -104,6 +106,7 @@ pub async fn update_all_mods(workspace_dir: &Path, dry_run: bool) -> Result<Vec<
             locked.url = file.url.clone();
             locked.size = file.size;
             locked.sha1 = file.sha1.clone();
+            locked.sha256 = None;
             locked.sha512 = file.sha512.clone();
         }
     }
@@ -214,6 +217,7 @@ pub async fn add_modrinth_mod(
             url: file.url.clone(),
             size: file.size,
             sha1: file.sha1.clone(),
+            sha256: None,
             sha512: file.sha512.clone(),
             required_by: required_by.into_iter().collect(),
         };
@@ -459,7 +463,11 @@ pub async fn sync_mods_dir(workspace_dir: &Path, lock: &PackLock) -> Result<usiz
         };
 
         if target.exists() {
-            if let Some(expected_sha1) = &entry.sha1 {
+            if let Some(expected_sha256) = &entry.sha256 {
+                if sha256_file(&target).await? == *expected_sha256 {
+                    continue;
+                }
+            } else if let Some(expected_sha1) = &entry.sha1 {
                 if sha1_file(&target).await? == *expected_sha1 {
                     continue;
                 }
@@ -468,12 +476,31 @@ pub async fn sync_mods_dir(workspace_dir: &Path, lock: &PackLock) -> Result<usiz
             }
         }
 
-        // Check global content-addressed cache before hitting the network
-        if let (Some(dir), Some(expected_sha1)) = (&cache_dir, &entry.sha1) {
-            let cached = dir.join(format!("{expected_sha1}.jar"));
-            if cached.is_file() && sha1_file(&cached).await? == *expected_sha1 {
-                link_or_copy(&cached, &target)?;
-                continue;
+        // Check global content-addressed cache (by sha256 first, then sha1) before hitting the network
+        if let Some(dir) = &cache_dir {
+            if let Some(expected_sha256) = &entry.sha256 {
+                let cached = dir.join(format!("{expected_sha256}.jar"));
+                if cached.is_file() && sha256_file(&cached).await? == *expected_sha256 {
+                    link_or_copy(&cached, &target)?;
+                    continue;
+                }
+            }
+            if let Some(expected_sha1) = &entry.sha1 {
+                // Also resolve via SQLite dual-index if cached under sha256
+                if let Some(idx) = crate::cache_db::CacheIndex::open_default() {
+                    if let Ok(Some(art)) = idx.find_by_sha1(expected_sha1) {
+                        let cached = dir.join(format!("{}.jar", art.sha256));
+                        if cached.is_file() && sha256_file(&cached).await? == art.sha256 {
+                            link_or_copy(&cached, &target)?;
+                            continue;
+                        }
+                    }
+                }
+                let legacy_cached = dir.join(format!("{expected_sha1}.jar"));
+                if legacy_cached.is_file() && sha1_file(&legacy_cached).await? == *expected_sha1 {
+                    link_or_copy(&legacy_cached, &target)?;
+                    continue;
+                }
             }
         }
 
@@ -486,7 +513,16 @@ pub async fn sync_mods_dir(workspace_dir: &Path, lock: &PackLock) -> Result<usiz
             .await?;
 
         let actual_sha1 = hex_sha1(&bytes);
-        if let Some(expected_sha1) = &entry.sha1 {
+        let actual_sha256 = sha256_hex(&bytes);
+        if let Some(expected_sha256) = &entry.sha256 {
+            if actual_sha256 != *expected_sha256 {
+                return Err(CoreError::HashMismatch {
+                    filename: entry.filename.clone(),
+                    expected: expected_sha256.clone(),
+                    actual: actual_sha256,
+                });
+            }
+        } else if let Some(expected_sha1) = &entry.sha1 {
             if actual_sha1 != *expected_sha1 {
                 return Err(CoreError::HashMismatch {
                     filename: entry.filename.clone(),
@@ -496,19 +532,27 @@ pub async fn sync_mods_dir(workspace_dir: &Path, lock: &PackLock) -> Result<usiz
             }
         }
 
-        // Store in global content-addressed cache, then hardlink/copy to target
+        // Store in global content-addressed cache (keyed by sha256, dual-indexed with sha1 in SQLite),
+        // then hardlink (with graceful copy fallback across filesystems/drives) to target.
         if let Some(dir) = &cache_dir {
-            let cached = dir.join(format!("{actual_sha1}.jar"));
+            let cached = dir.join(format!("{actual_sha256}.jar"));
             if !cached.exists() {
                 let _ = tokio::fs::write(&cached, &bytes).await;
             }
             if let Some(idx) = crate::cache_db::CacheIndex::open_default() {
-                let _ = idx.record_jar(
+                let _ = idx.record_artifact(
                     &actual_sha1,
+                    &actual_sha256,
                     &entry.filename,
                     &entry.project_id,
                     &entry.platform.to_string(),
                     bytes.len() as u64,
+                );
+                let _ = idx.index_jar_packages(
+                    &cached,
+                    &entry.slug,
+                    &entry.name,
+                    &format!("mods/{}.pw.toml", entry.slug),
                 );
             }
             if cached.is_file() && link_or_copy(&cached, &target).is_ok() {
@@ -593,6 +637,7 @@ pub async fn add_curseforge_mod(
             url: file.url.clone(),
             size: file.size,
             sha1: file.sha1.clone(),
+            sha256: None,
             sha512: None,
             required_by: Vec::new(),
         };
@@ -671,12 +716,32 @@ pub async fn install_modrinth_asset(
         .await?;
     tokio::fs::write(&dest, &bytes).await?;
 
+    if matches!(target_folder, "resourcepacks" | "shaderpacks") {
+        let sha256 = sha256_hex(&bytes);
+        let _ = write_packwiz_asset_metafile(
+            workspace_dir,
+            target_folder,
+            id_or_slug,
+            &chosen.name,
+            &file.filename,
+            &file.url,
+            &sha256,
+            &chosen.project_id,
+            &chosen.id,
+        );
+    }
+
     Ok(format!("{target_folder}/{}", file.filename))
 }
 
 async fn sha1_file(path: &Path) -> Result<String> {
     let bytes = tokio::fs::read(path).await?;
     Ok(hex_sha1(&bytes))
+}
+
+async fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = tokio::fs::read(path).await?;
+    Ok(sha256_hex(&bytes))
 }
 
 fn hex_sha1(bytes: &[u8]) -> String {

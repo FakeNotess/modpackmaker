@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import CodeMirror from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
@@ -20,6 +21,7 @@ import {
   FileCode2,
   FilePlus,
   FileSearch,
+  FlaskConical,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -47,6 +49,7 @@ import { BottomPanel, BottomTab, DiagnosticItem } from "./components/BottomPanel
 import { MigrationAssistant } from "./components/MigrationAssistant";
 import { PackSettingsPage } from "./components/PackSettingsPage";
 import { TestingAutomationPanel } from "./components/TestingAutomationPanel";
+import { Tier1CrashForensicsCard } from "./components/Tier1CrashForensicsCard";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
   ContextMenu,
@@ -61,6 +64,14 @@ import {
   StudioGroup,
   StudioSubEditor,
 } from "./components/ModpackEditors";
+import {
+  ContextualDrawer,
+  isContextualDrawerSupported,
+} from "./components/ContextualDrawer";
+import {
+  StudioFinish,
+  useUiPreferencesStore,
+} from "./store/useUiPreferencesStore";
 import { AppSettings, SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastContainer, ToastItem } from "./components/Toasts";
@@ -83,9 +94,15 @@ const KUBEJS_SNIPPETS: [string, string][] = [
   ],
 ];
 
-type ViewMode = "easy" | "ide";
 type StudioTheme = "workbench" | "paper" | "moss";
-type EasyTab = "mods" | "studio" | "balance" | "backups" | "export" | "settings";
+type EasyTab =
+  | "mods"
+  | "studio"
+  | "balance"
+  | "testing"
+  | "backups"
+  | "export"
+  | "settings";
 type IdeTab = "explorer" | "find" | "search" | "mods" | "graph" | "git" | "snapshots" | "tools";
 type ContentType = "mod" | "shader" | "resourcepack" | "datapack";
 type ModLoader = "fabric" | "neoforge" | "forge" | "quilt";
@@ -259,23 +276,41 @@ function formatEpoch(epoch: number): string {
 
 function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("easy");
-  const [studioTheme, setStudioTheme] = useState<StudioTheme>(() => {
-    const saved = localStorage.getItem("modpack_studio_theme");
-    return saved === "paper" || saved === "moss" || saved === "workbench"
-      ? saved
-      : "workbench";
-  });
+  const {
+    uiMode: viewMode,
+    setUiMode: setViewMode,
+    ideContextualDrawer,
+    studioFinish,
+    setStudioFinish,
+  } = useUiPreferencesStore();
+  const [sessionDrawerDismissed, setSessionDrawerDismissed] = useState(false);
+
+  const studioTheme: StudioTheme =
+    studioFinish === "studio-paper"
+      ? "paper"
+      : studioFinish === "forest-ink"
+        ? "moss"
+        : "workbench";
+  const setStudioTheme = (next: StudioTheme) => {
+    const mapped: StudioFinish =
+      next === "paper"
+        ? "studio-paper"
+        : next === "moss"
+          ? "forest-ink"
+          : "graphite-copper";
+    setStudioFinish(mapped);
+  };
   const [easyTab, setEasyTab] = useState<EasyTab>("mods");
   const [contentSubTab, setContentSubTab] = useState<"installed" | "add">("installed");
-  const [settingsTab, setSettingsTab] = useState<"general" | "java">("general");
+  const [settingsTab, setSettingsTab] = useState<"general" | "java" | "storage">("general");
   const [ideTab, setIdeTab] = useState<IdeTab>("explorer");
   const lastFocusRefreshRef = useRef<number>(0);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = studioTheme;
-    localStorage.setItem("modpack_studio_theme", studioTheme);
-  }, [studioTheme]);
+    document.documentElement.dataset.theme = studioFinish;
+    document.documentElement.dataset.density =
+      viewMode === "easy" ? "studio" : "ide";
+  }, [studioFinish, viewMode]);
 
   const [scanResult, setScanResult] = useState<LauncherScanResult>({
     locations: [],
@@ -302,6 +337,11 @@ function App() {
 
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<{
+    percent: number;
+    message: string;
+    active: boolean;
+  } | null>(null);
 
   const [openTabs, setOpenTabs] = useState<OpenFileTab[]>([]);
   const [activeTabPath, setActiveTabPath] = useState<string | null>(null);
@@ -368,6 +408,29 @@ function App() {
     return saved >= 150 && saved <= 520 ? saved : 256;
   });
 
+  const toastTimersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimersRef.current) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  // Release workspace-scoped buffers when switching or closing a workspace
+  useEffect(() => {
+    setOpenTabs([]);
+    setActiveTabPath(null);
+    setSearchResults([]);
+    setGlobalFindHits([]);
+    setConfigDiffState(null);
+    setDiffPreview(null);
+    setTestOutput(null);
+    setSelectedModIds([]);
+  }, [workspace?.path]);
+
   function pushToast(
     kind: ToastItem["kind"],
     message: string,
@@ -377,43 +440,51 @@ function App() {
     const id = toastIdRef.current++;
     setStatusMsg(message);
     setToasts((prev) => [...prev.slice(-3), { id, kind, message, actionLabel, onAction }]);
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(timer);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
+    toastTimersRef.current.add(timer);
   }
 
   function startSidebarResize(e: React.MouseEvent) {
     e.preventDefault();
     const startX = e.clientX;
     const startW = sidebarWidth;
+    let latestW = startW;
     function onMove(ev: MouseEvent) {
-      const next = Math.min(480, Math.max(200, startW + (ev.clientX - startX)));
-      setSidebarWidth(next);
-      localStorage.setItem("modpack_studio_sidebar_w", String(next));
+      latestW = Math.min(480, Math.max(200, startW + (ev.clientX - startX)));
+      setSidebarWidth(latestW);
     }
     function onUp() {
+      localStorage.setItem("modpack_studio_sidebar_w", String(latestW));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     }
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }
 
   function startBottomResize(e: React.MouseEvent) {
     e.preventDefault();
     const startY = e.clientY;
     const startH = bottomHeight;
+    let latestH = startH;
     function onMove(ev: MouseEvent) {
-      const next = Math.min(520, Math.max(150, startH + (startY - ev.clientY)));
-      setBottomHeight(next);
-      localStorage.setItem("modpack_studio_bottom_h", String(next));
+      latestH = Math.min(520, Math.max(150, startH + (startY - ev.clientY)));
+      setBottomHeight(latestH);
     }
     function onUp() {
+      localStorage.setItem("modpack_studio_bottom_h", String(latestH));
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     }
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }
   const [diffPreview, setDiffPreview] = useState<{
     id: string;
@@ -434,16 +505,40 @@ function App() {
     invoke<ExternalEditor[]>("list_external_editors")
       .then(setExternalEditors)
       .catch(() => {});
-    invoke<JavaInstallation[]>("detect_java_cmd")
-      .then(setJavaRuntimes)
-      .catch(() => {});
-    invoke<CacheStats | null>("cache_stats_cmd")
-      .then(setCacheStats)
-      .catch(() => {});
     invoke<AppSettings>("get_settings_cmd")
       .then(setSettings)
       .catch(() => {});
-    refreshLauncherScan();
+
+    // Silent first-run bootstrap: SQLite dual-hash cache, launcher scan, and Java detection
+    invoke<{
+      cache: CacheStats | null;
+      launchers: LauncherScanResult;
+      java_runtimes: JavaInstallation[];
+    }>("bootstrap_environment")
+      .then((res) => {
+        setCacheStats(res.cache);
+        setScanResult(res.launchers);
+        setJavaRuntimes(res.java_runtimes);
+      })
+      .catch(() => {
+        refreshLauncherScan();
+      });
+
+    let unlisten: (() => void) | undefined;
+    listen<{ percent: number; message: string; active: boolean }>(
+      "runtime:download-progress",
+      (ev) => {
+        setRuntimeProgress(ev.payload.active ? ev.payload : null);
+      }
+    )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -470,6 +565,7 @@ function App() {
         setShortcutsOpen((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
+        setViewMode("ide");
         setPaletteOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key === "`") {
         e.preventDefault();
@@ -586,7 +682,7 @@ function App() {
         loader: initLoader,
       });
       await handleOpenWorkspace(workspace.path);
-      setStatusMsg("Initialized pack.toml & pack.lock.");
+      setStatusMsg("Initialized packwiz pack.toml & index.toml.");
     } catch (err) {
       setStatusMsg(`Init failed: ${err}`);
     } finally {
@@ -969,7 +1065,7 @@ function App() {
 
   async function handleSyncMods() {
     if (!workspace) return;
-    setBusyMsg("Syncing mods/ from pack.lock...");
+    setBusyMsg("Syncing mods/ from index.toml...");
     try {
       const downloaded = await invoke<number>("sync_workspace_cmd", {
         path: workspace.path,
@@ -1696,7 +1792,7 @@ function App() {
         {
           id: "sync-mods",
           category: "Mods",
-          label: "Sync mods/ from pack.lock",
+          label: "Sync mods/ from index.toml",
           run: () => handleSyncMods(),
         },
         {
@@ -2016,6 +2112,11 @@ function App() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {runtimeProgress?.active && (
+            <span className="text-[11px] font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-700/60 px-2 py-0.5 rounded-[3px]">
+              {runtimeProgress.message} ({runtimeProgress.percent}%)
+            </span>
+          )}
           {busyMsg && (
             <span className="text-[11px] font-mono text-[var(--accent)] bg-[var(--accent-soft)] border border-[var(--accent-line)] px-2 py-0.5 rounded-[3px]">
               {busyMsg}
@@ -2515,6 +2616,14 @@ function App() {
                     ["mods", "Installed Content", workspace.manifest.mods.length, Package],
                     ["studio", "Modpack Editors", null, Layers],
                     ["balance", "Balance & Damage", null, Scale],
+                    [
+                      "testing",
+                      "Testing & Crashes",
+                      workspace.diagnostics.length > 0
+                        ? workspace.diagnostics.length
+                        : null,
+                      FlaskConical,
+                    ],
                     ["backups", "Backups", workspace.snapshots.length, History],
                     ["export", "Export & Tools", null, Download],
                     ["settings", "Pack Settings", null, SlidersHorizontal],
@@ -2551,7 +2660,7 @@ function App() {
             {/* Bottom Diagnostic Ledger */}
             <button
               type="button"
-              onClick={() => setEasyTab("export")}
+              onClick={() => setEasyTab("testing")}
               className={`w-full text-left px-4 py-2.5 border-t border-[var(--border)] text-[11px] font-mono transition-colors inline-flex items-center gap-2 ${
                 workspace.diagnostics.length === 0
                   ? "bg-[var(--bg-well)] text-[var(--ok)] hover:bg-[var(--surface-2)]"
@@ -3039,7 +3148,7 @@ function App() {
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={
                       contentType === "mod"
-                        ? "Search mods (sodium, iris, jei, create, lithium)…"
+                        ? "Search mods or paste CurseForge slug / URL / ID…"
                         : `Search ${contentType}s on Modrinth…`
                     }
                     className="flex-1 bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-3.5 py-2 text-sm text-[var(--ink)] placeholder:text-[var(--faint)] focus:border-[var(--accent)] focus:outline-none"
@@ -3051,6 +3160,18 @@ function App() {
                   >
                     Search
                   </button>
+                  {contentType === "mod" && searchQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleAddMod(searchQuery.trim(), "curseforge")
+                      }
+                      title="Cross-platform download: fetch directly from CurseForge (via packwiz) into mods/ even if not on Modrinth"
+                      className="px-3.5 py-2 rounded-[3px] border border-[var(--accent-line)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-xs font-semibold text-[var(--accent)] whitespace-nowrap"
+                    >
+                      + From CurseForge
+                    </button>
+                  )}
                 </div>
 
                 {searchResults.length === 0 ? (
@@ -3422,8 +3543,53 @@ function App() {
                     </span>
                   </div>
                 )}
+              </div>
+            )}
 
-                {/* Friendly Testing & Crash Automation Panel */}
+            {easyTab === "testing" && (
+              <div className="max-w-4xl space-y-5">
+                <div>
+                  <h2 className="text-lg font-semibold">
+                    Testing, Diagnostics &amp; Crash Forensics
+                  </h2>
+                  <p className="text-xs text-[var(--muted)] mt-0.5">
+                    Analyze crash reports and logs with instant Level 1 attribution, run automated diagnostic suites, or auto-bisect crashing mods.
+                  </p>
+                </div>
+
+                {/* Level 1 Deterministic Crash & Log Forensics GUI */}
+                <Tier1CrashForensicsCard
+                  workspacePath={workspace.path}
+                  onDisableMod={(culprit) => {
+                    const locked = workspace.lock?.locked_mods.find(
+                      (l) =>
+                        l.filename.toLowerCase() === culprit.toLowerCase() ||
+                        l.slug.toLowerCase() === culprit.toLowerCase()
+                    );
+                    const targetSlug =
+                      locked?.slug ??
+                      workspace.manifest?.mods.find(
+                        (m) =>
+                          m.slug.toLowerCase() === culprit.toLowerCase() ||
+                          m.name.toLowerCase() === culprit.toLowerCase()
+                      )?.slug;
+                    if (targetSlug) {
+                      handleToggleMod(targetSlug, false);
+                    } else {
+                      pushToast(
+                        "info",
+                        `Disable ${culprit} manually in mods/ (not tracked in index.toml)`
+                      );
+                    }
+                  }}
+                  onOpenFileInIde={(relPath) => {
+                    setViewMode("ide");
+                    handleOpenFile(relPath);
+                  }}
+                  onNotify={(kind, msg) => pushToast(kind, msg)}
+                />
+
+                {/* Friendly Testing, Diagnostic Suites & Crash Bisection Panel */}
                 <TestingAutomationPanel
                   workspacePath={workspace.path}
                   mcVersion={workspace.manifest.mc_version}
@@ -3462,17 +3628,18 @@ function App() {
                     } else {
                       pushToast(
                         "info",
-                        `Disable ${culprit} manually in mods/ (not tracked in pack.lock)`
+                        `Disable ${culprit} manually in mods/ (not tracked in index.toml)`
                       );
                     }
                   }}
                   onNotify={(kind, msg) => pushToast(kind, msg)}
                 />
 
+                {/* Workspace Health & Log Diagnostics Ledger */}
                 <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-[var(--ink-2)]">
-                      Diagnostics ({workspace.diagnostics.length})
+                      Workspace Diagnostics ({workspace.diagnostics.length})
                     </h3>
                     <button
                       type="button"
@@ -3483,7 +3650,7 @@ function App() {
                     </button>
                   </div>
                   {workspace.diagnostics.length === 0 ? (
-                    <p className="text-xs text-[var(--accent)]">
+                    <p className="text-xs text-[var(--ok)]">
                       ✓ Everything looks clean — no missing jars or crash log
                       errors detected.
                     </p>
@@ -3500,7 +3667,7 @@ function App() {
                                 d.severity === "error"
                                   ? "text-[var(--danger)]"
                                   : d.severity === "warning"
-                                    ? "text-[var(--danger)]"
+                                    ? "text-amber-400"
                                     : "text-sky-400"
                               }`}
                             >
@@ -4368,6 +4535,24 @@ function App() {
                           </option>
                         ))}
                       </select>
+                      {isContextualDrawerSupported(activeTab.relativePath) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSessionDrawerDismissed((prev) =>
+                              ideContextualDrawer ? !prev : false
+                            )
+                          }
+                          title="Toggle two-way Contextual Form / Rule Drawer"
+                          className={`px-2 py-1 text-xs rounded border ${
+                            ideContextualDrawer && !sessionDrawerDismissed
+                              ? "bg-[var(--accent-soft)] border-[var(--accent-line)] text-[var(--accent)]"
+                              : "bg-[var(--surface)] border-[var(--border-strong)] text-[var(--ink-2)]"
+                          }`}
+                        >
+                          Split Form
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleSaveActiveFile}
@@ -4403,50 +4588,72 @@ function App() {
                         </span>
                       </div>
                     </div>
-                    <div
-                      className="flex-1 min-h-0 overflow-auto select-text"
-                      onKeyDown={(e) => {
-                        if (
-                          (e.ctrlKey || e.metaKey) &&
-                          e.key.toLowerCase() === "s"
-                        ) {
-                          e.preventDefault();
-                          handleSaveActiveFile();
-                        }
-                      }}
-                    >
-                      <CodeMirror
-                        value={activeTab.content}
-                        height="100%"
-                        theme={studioTheme === "paper" ? "light" : oneDark}
-                        extensions={
-                          activeTab.relativePath.endsWith(".js") ||
-                          activeTab.relativePath.endsWith(".ts")
-                            ? [javascript()]
-                            : activeTab.relativePath.endsWith(".json") ||
-                                activeTab.relativePath.endsWith(".json5")
-                              ? [json()]
-                              : activeTab.relativePath.endsWith(".toml") ||
-                                  activeTab.relativePath.endsWith(".lock")
-                                ? [tomlLang]
-                                : activeTab.relativePath.endsWith(".properties") ||
-                                    activeTab.relativePath.endsWith(".cfg") ||
-                                    activeTab.relativePath.endsWith("options.txt")
-                                  ? [propertiesLang]
-                                  : []
-                        }
-                        onChange={(val) => {
-                          setOpenTabs((prev) =>
-                            prev.map((t) =>
-                              t.relativePath === activeTab.relativePath
-                                ? { ...t, content: val, dirty: true }
-                                : t
-                            )
-                          );
+                    <div className="flex-1 flex min-h-0">
+                      <div
+                        className="flex-1 min-w-0 min-h-0 overflow-auto select-text"
+                        onKeyDown={(e) => {
+                          if (
+                            (e.ctrlKey || e.metaKey) &&
+                            e.key.toLowerCase() === "s"
+                          ) {
+                            e.preventDefault();
+                            handleSaveActiveFile();
+                          }
                         }}
-                        style={{ fontSize: `${settings.editor_font_size}px` }}
-                        className="h-full"
-                      />
+                      >
+                        <CodeMirror
+                          value={activeTab.content}
+                          height="100%"
+                          theme={studioTheme === "paper" ? "light" : oneDark}
+                          extensions={
+                            activeTab.relativePath.endsWith(".js") ||
+                            activeTab.relativePath.endsWith(".ts")
+                              ? [javascript()]
+                              : activeTab.relativePath.endsWith(".json") ||
+                                  activeTab.relativePath.endsWith(".json5")
+                                ? [json()]
+                                : activeTab.relativePath.endsWith(".toml") ||
+                                    activeTab.relativePath.endsWith(".lock")
+                                  ? [tomlLang]
+                                  : activeTab.relativePath.endsWith(".properties") ||
+                                      activeTab.relativePath.endsWith(".cfg") ||
+                                      activeTab.relativePath.endsWith("options.txt")
+                                    ? [propertiesLang]
+                                    : []
+                          }
+                          onChange={(val) => {
+                            setOpenTabs((prev) =>
+                              prev.map((t) =>
+                                t.relativePath === activeTab.relativePath
+                                  ? { ...t, content: val, dirty: true }
+                                  : t
+                              )
+                            );
+                          }}
+                          style={{ fontSize: `${settings.editor_font_size}px` }}
+                          className="h-full"
+                        />
+                      </div>
+                      {workspace &&
+                        ideContextualDrawer &&
+                        !sessionDrawerDismissed &&
+                        isContextualDrawerSupported(activeTab.relativePath) && (
+                          <ContextualDrawer
+                            workspacePath={workspace.path}
+                            relativePath={activeTab.relativePath}
+                            bufferContent={activeTab.content}
+                            onApplyBuffer={(nextContent) => {
+                              setOpenTabs((prev) =>
+                                prev.map((t) =>
+                                  t.relativePath === activeTab.relativePath
+                                    ? { ...t, content: nextContent, dirty: false }
+                                    : t
+                                )
+                              );
+                            }}
+                            onClose={() => setSessionDrawerDismissed(true)}
+                          />
+                        )}
                     </div>
                   </div>
                 ) : (
@@ -4616,6 +4823,7 @@ function App() {
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
+        workspacePath={workspace?.path ?? null}
         onClose={() => {
           setSettingsOpen(false);
           setSettingsTab("general");

@@ -1,8 +1,10 @@
 use crate::error::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zip::ZipArchive;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -11,7 +13,27 @@ pub struct CacheStats {
     pub db_path: String,
 }
 
-/// Local SQLite index backing the global content-addressed `.jar` cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedArtifact {
+    pub sha1: String,
+    pub sha256: String,
+    pub filename: String,
+    pub project_id: String,
+    pub platform: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageModMatch {
+    pub package_prefix: String,
+    pub mod_slug: String,
+    pub mod_name: String,
+    pub pw_toml_path: String,
+}
+
+/// Local SQLite index backing the global content-addressed `.jar` cache,
+/// dual-indexed by both `sha1` (Modrinth/CurseForge adoption) and `sha256` (`packwiz`),
+/// plus a `mod_packages` reverse index for sub-5ms Java stack-frame attribution.
 pub struct CacheIndex {
     conn: Connection,
     db_path: PathBuf,
@@ -29,22 +51,31 @@ impl CacheIndex {
         let conn = Connection::open(&db_path)
             .map_err(|e| crate::error::CoreError::Other(format!("SQLite open error: {e}")))?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cached_jars (
-                sha1 TEXT PRIMARY KEY,
+            "CREATE TABLE IF NOT EXISTS artifacts (
+                sha256 TEXT PRIMARY KEY,
+                sha1 TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 project_id TEXT NOT NULL,
                 platform TEXT NOT NULL,
                 size INTEGER NOT NULL,
                 last_used_epoch INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_artifacts_sha1 ON artifacts(sha1);
+            CREATE TABLE IF NOT EXISTS mod_packages (
+                package_prefix TEXT PRIMARY KEY,
+                mod_slug TEXT NOT NULL,
+                mod_name TEXT NOT NULL,
+                pw_toml_path TEXT NOT NULL
             );",
         )
         .map_err(|e| crate::error::CoreError::Other(format!("SQLite init error: {e}")))?;
         Ok(Self { conn, db_path })
     }
 
-    pub fn record_jar(
+    pub fn record_artifact(
         &self,
         sha1: &str,
+        sha256: &str,
         filename: &str,
         project_id: &str,
         platform: &str,
@@ -56,20 +87,131 @@ impl CacheIndex {
             .unwrap_or(0);
         self.conn
             .execute(
-                "INSERT INTO cached_jars (sha1, filename, project_id, platform, size, last_used_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(sha1) DO UPDATE SET last_used_epoch = excluded.last_used_epoch",
-                params![sha1, filename, project_id, platform, size as i64, now],
+                "INSERT INTO artifacts (sha256, sha1, filename, project_id, platform, size, last_used_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                   sha1 = excluded.sha1,
+                   filename = excluded.filename,
+                   last_used_epoch = excluded.last_used_epoch",
+                params![sha256, sha1, filename, project_id, platform, size as i64, now],
             )
             .map_err(|e| crate::error::CoreError::Other(format!("SQLite write error: {e}")))?;
         Ok(())
+    }
+
+    /// Scan `.class` entries in `jar_path` and populate `mod_packages` (`package_prefix -> mod_slug, mod_name, pw_toml_path`).
+    pub fn index_jar_packages(
+        &self,
+        jar_path: &Path,
+        mod_slug: &str,
+        mod_name: &str,
+        pw_toml_path: &str,
+    ) -> Result<usize> {
+        let prefixes = extract_jar_package_prefixes(jar_path);
+        if prefixes.is_empty() {
+            return Ok(0);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "INSERT INTO mod_packages (package_prefix, mod_slug, mod_name, pw_toml_path)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(package_prefix) DO UPDATE SET
+                   mod_slug = excluded.mod_slug,
+                   mod_name = excluded.mod_name,
+                   pw_toml_path = excluded.pw_toml_path",
+            )
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite prepare error: {e}")))?;
+
+        let mut count = 0usize;
+        for prefix in &prefixes {
+            if stmt
+                .execute(params![prefix, mod_slug, mod_name, pw_toml_path])
+                .is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Resolve a fully-qualified Java class name (e.g. `com.simibubi.create.content.kinetics.Block`)
+    /// to its owning mod in `mod_packages` via longest-prefix lookup (< 5ms).
+    pub fn resolve_class_to_mod(&self, class_name: &str) -> Option<PackageModMatch> {
+        let normalized = class_name.trim().replace('/', ".");
+        let parts: Vec<&str> = normalized.split('.').collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        for depth in (2..=parts.len().min(4)).rev() {
+            let candidate = parts[..depth].join(".");
+            if let Ok(Some(found)) = self
+                .conn
+                .query_row(
+                    "SELECT package_prefix, mod_slug, mod_name, pw_toml_path FROM mod_packages WHERE package_prefix = ?1 LIMIT 1",
+                    params![candidate],
+                    |row| {
+                        Ok(PackageModMatch {
+                            package_prefix: row.get(0)?,
+                            mod_slug: row.get(1)?,
+                            mod_name: row.get(2)?,
+                            pw_toml_path: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn find_by_sha1(&self, sha1: &str) -> Result<Option<CachedArtifact>> {
+        self.conn
+            .query_row(
+                "SELECT sha1, sha256, filename, project_id, platform, size FROM artifacts WHERE sha1 = ?1 LIMIT 1",
+                params![sha1],
+                |row| {
+                    Ok(CachedArtifact {
+                        sha1: row.get(0)?,
+                        sha256: row.get(1)?,
+                        filename: row.get(2)?,
+                        project_id: row.get(3)?,
+                        platform: row.get(4)?,
+                        size: row.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite query error: {e}")))
+    }
+
+    pub fn find_by_sha256(&self, sha256: &str) -> Result<Option<CachedArtifact>> {
+        self.conn
+            .query_row(
+                "SELECT sha1, sha256, filename, project_id, platform, size FROM artifacts WHERE sha256 = ?1 LIMIT 1",
+                params![sha256],
+                |row| {
+                    Ok(CachedArtifact {
+                        sha1: row.get(0)?,
+                        sha256: row.get(1)?,
+                        filename: row.get(2)?,
+                        project_id: row.get(3)?,
+                        platform: row.get(4)?,
+                        size: row.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite query error: {e}")))
     }
 
     pub fn stats(&self) -> Result<CacheStats> {
         let (count, total): (i64, i64) = self
             .conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cached_jars",
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM artifacts",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -83,17 +225,110 @@ impl CacheIndex {
     }
 }
 
+/// Extract unique 2-to-3 segment Java package prefixes from `.class` entries in a `.jar`,
+/// excluding JVM, Mojang, Minecraft, and common shaded library namespaces.
+pub fn extract_jar_package_prefixes(jar_path: &Path) -> BTreeSet<String> {
+    let mut prefixes = BTreeSet::new();
+    let Ok(file) = std::fs::File::open(jar_path) else {
+        return prefixes;
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return prefixes;
+    };
+
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else {
+            continue;
+        };
+        let name = entry.name();
+        if !name.ends_with(".class") || name.starts_with("META-INF/") {
+            continue;
+        }
+        let segments: Vec<&str> = name.split('/').collect();
+        if segments.len() < 3 {
+            continue;
+        }
+        let pkg_segs = &segments[..segments.len() - 1];
+        let depth = pkg_segs.len().min(3);
+        let prefix = pkg_segs[..depth].join(".");
+        if is_ignored_package_prefix(&prefix) {
+            continue;
+        }
+        prefixes.insert(prefix);
+    }
+    prefixes
+}
+
+fn is_ignored_package_prefix(prefix: &str) -> bool {
+    const IGNORED: &[&str] = &[
+        "java.",
+        "javax.",
+        "sun.",
+        "jdk.",
+        "net.minecraft",
+        "com.mojang",
+        "org.slf4j",
+        "org.apache",
+        "org.objectweb",
+        "com.google",
+        "io.netty",
+        "it.unimi",
+        "org.lwjgl",
+        "org.spongepowered",
+    ];
+    IGNORED.iter().any(|p| prefix.starts_with(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use tempfile::tempdir;
+    use zip::write::SimpleFileOptions;
 
     #[test]
-    fn sqlite_cache_index_records_and_reports_stats() {
+    fn sqlite_cache_index_dual_indexes_sha1_sha256_and_mod_packages() {
         let dir = tempdir().unwrap();
         let idx = CacheIndex::open_in(dir.path()).unwrap();
-        idx.record_jar("abc123", "sodium.jar", "AANobbMI", "modrinth", 1024)
+        idx.record_artifact(
+            "abc123sha1",
+            "def456sha256",
+            "sodium.jar",
+            "AANobbMI",
+            "modrinth",
+            1024,
+        )
+        .unwrap();
+
+        let by_sha1 = idx.find_by_sha1("abc123sha1").unwrap().unwrap();
+        assert_eq!(by_sha1.sha256, "def456sha256");
+
+        let by_sha256 = idx.find_by_sha256("def456sha256").unwrap().unwrap();
+        assert_eq!(by_sha256.sha1, "abc123sha1");
+
+        // Build a tiny jar with a Create-like class entry
+        let jar_path = dir.path().join("create.jar");
+        {
+            let f = std::fs::File::create(&jar_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("com/simibubi/create/CreateMod.class", opts)
+                .unwrap();
+            z.write_all(b"class").unwrap();
+            z.finish().unwrap();
+        }
+
+        let indexed = idx
+            .index_jar_packages(&jar_path, "create", "Create", "mods/create.pw.toml")
             .unwrap();
+        assert_eq!(indexed, 1);
+
+        let matched = idx
+            .resolve_class_to_mod("com.simibubi.create.content.kinetics.TorqueEngine")
+            .unwrap();
+        assert_eq!(matched.mod_slug, "create");
+        assert_eq!(matched.pw_toml_path, "mods/create.pw.toml");
+
         let stats = idx.stats().unwrap();
         assert_eq!(stats.cached_jars, 1);
         assert_eq!(stats.total_bytes, 1024);

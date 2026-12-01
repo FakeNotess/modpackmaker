@@ -1,12 +1,14 @@
 use crate::error::{CoreError, Result};
-use crate::manifest::{LOCK_FILENAME, MANIFEST_FILENAME, PackLock, PackManifest};
+use crate::manifest::{
+    INDEX_FILENAME, MANIFEST_FILENAME, STUDIO_METADATA_FILENAME, PackLock, PackManifest,
+};
 use crate::sync::sync_mods_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SNAPSHOT_DIR: &str = ".modpack-studio/snapshots";
+const SNAPSHOT_DIR: &str = ".studio/snapshots";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotInfo {
@@ -137,8 +139,12 @@ pub fn diff_snapshot(workspace_dir: &Path, snapshot_id: &str) -> Result<Snapshot
     let current_lock =
         PackLock::load_or_empty(workspace_dir, &current_manifest.mc_version, current_manifest.loader)?;
 
-    let snap_lock_raw = std::fs::read_to_string(snap_dir.join(LOCK_FILENAME)).unwrap_or_default();
-    let snap_lock: PackLock = toml::from_str(&snap_lock_raw).unwrap_or(PackLock {
+    let snap_lock = PackLock::load_or_empty(
+        &snap_dir,
+        &current_manifest.mc_version,
+        current_manifest.loader,
+    )
+    .unwrap_or(PackLock {
         mc_version: current_manifest.mc_version,
         loader: current_manifest.loader,
         locked_mods: Vec::new(),
@@ -214,9 +220,31 @@ pub fn create_snapshot(workspace_dir: &Path, label: &str) -> Result<SnapshotInfo
         PackManifest::path_in(workspace_dir),
         dir.join(MANIFEST_FILENAME),
     )?;
-    let lock_src = PackLock::path_in(workspace_dir);
-    if lock_src.exists() {
-        std::fs::copy(lock_src, dir.join(LOCK_FILENAME))?;
+    let index_src = PackLock::index_path_in(workspace_dir);
+    if index_src.is_file() {
+        std::fs::copy(index_src, dir.join(INDEX_FILENAME))?;
+    }
+    let meta_src = workspace_dir.join(STUDIO_METADATA_FILENAME);
+    if meta_src.is_file() {
+        let meta_dst = dir.join(STUDIO_METADATA_FILENAME);
+        if let Some(parent) = meta_dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(meta_src, meta_dst)?;
+    }
+    // Snapshot packwiz `.pw.toml` metafiles in `mods/`
+    let mods_src = workspace_dir.join("mods");
+    if mods_src.is_dir() {
+        let mods_dst = dir.join("mods");
+        if let Ok(entries) = std::fs::read_dir(&mods_src) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".pw.toml") {
+                    std::fs::create_dir_all(&mods_dst)?;
+                    let _ = std::fs::copy(entry.path(), mods_dst.join(name));
+                }
+            }
+        }
     }
 
     // Snapshot config/ and kubejs/ overrides for side-by-side diffing and rollback
@@ -289,11 +317,50 @@ pub async fn rollback_snapshot(workspace_dir: &Path, snapshot_id: &str) -> Resul
         .and_then(|m| PackLock::load_or_empty(workspace_dir, &m.mc_version, m.loader).ok());
 
     let snap_manifest_path = snap_dir.join(MANIFEST_FILENAME);
-    let snap_lock_path = snap_dir.join(LOCK_FILENAME);
+    let snap_index_path = snap_dir.join(INDEX_FILENAME);
+    let snap_studio_meta = snap_dir.join(STUDIO_METADATA_FILENAME);
 
     std::fs::copy(&snap_manifest_path, PackManifest::path_in(workspace_dir))?;
-    if snap_lock_path.exists() {
-        std::fs::copy(&snap_lock_path, PackLock::path_in(workspace_dir))?;
+    if snap_index_path.is_file() {
+        std::fs::copy(&snap_index_path, PackLock::index_path_in(workspace_dir))?;
+    }
+    if snap_studio_meta.is_file() {
+        let dst = workspace_dir.join(STUDIO_METADATA_FILENAME);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&snap_studio_meta, dst)?;
+    }
+    // Restore `.pw.toml` metafiles in `mods/`
+    let ws_mods = workspace_dir.join("mods");
+    if ws_mods.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&ws_mods) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().ends_with(".pw.toml") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    let snap_mods = snap_dir.join("mods");
+    if snap_mods.is_dir() {
+        std::fs::create_dir_all(&ws_mods)?;
+        if let Ok(entries) = std::fs::read_dir(&snap_mods) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".pw.toml") {
+                    let _ = std::fs::copy(entry.path(), ws_mods.join(name));
+                }
+            }
+        }
+    }
+    // Restore `config/` and `kubejs/` overrides if captured in snapshot
+    let snap_overrides = snap_dir.join("overrides");
+    for folder in ["config", "kubejs"] {
+        let src = snap_overrides.join(folder);
+        if src.is_dir() {
+            let _ = copy_dir_recursive(&src, &workspace_dir.join(folder));
+        }
     }
 
     let restored_manifest = PackManifest::load(workspace_dir)?;

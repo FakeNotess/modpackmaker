@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import CodeMirror from "@uiw/react-codemirror";
+import { json } from "@codemirror/lang-json";
+import { oneDark } from "@codemirror/theme-one-dark";
 
 export interface ExternalEditor {
   id: string;
@@ -19,12 +22,19 @@ type ConfigValue =
   | { type: "string"; value: string }
   | { type: "list"; value: string[] };
 
+interface ConfigConstraints {
+  min?: number | null;
+  max?: number | null;
+  allowed_values?: string[];
+}
+
 interface ConfigEntry {
   path: string;
   section: string;
   key: string;
   value: ConfigValue;
   comment: string | null;
+  constraints?: ConfigConstraints | null;
 }
 
 interface ParsedConfig {
@@ -413,48 +423,81 @@ export function ConfigEditor({
 
                                 {(entry.value.type === "int" ||
                                   entry.value.type === "float") && (
-                                  <input
-                                    type="number"
-                                    step={
-                                      entry.value.type === "float" ? "any" : 1
-                                    }
-                                    aria-label={entry.key}
-                                    value={entry.value.value}
-                                    onChange={(e) => {
-                                      const parsedNum =
-                                        entry.value.type === "int"
-                                          ? parseInt(e.target.value, 10)
-                                          : parseFloat(e.target.value);
-                                      if (!Number.isNaN(parsedNum)) {
-                                        updateEntry(
-                                          entry.path,
-                                          entry.value.type === "int"
-                                            ? { type: "int", value: parsedNum }
-                                            : {
-                                                type: "float",
-                                                value: parsedNum,
-                                              }
-                                        );
+                                  <div className="flex items-center gap-2">
+                                    {(entry.constraints?.min != null ||
+                                      entry.constraints?.max != null) && (
+                                      <span className="text-[10px] text-[var(--faint)] font-mono">
+                                        {entry.constraints?.min ?? "−∞"}..
+                                        {entry.constraints?.max ?? "∞"}
+                                      </span>
+                                    )}
+                                    <input
+                                      type="number"
+                                      step={
+                                        entry.value.type === "float" ? "any" : 1
                                       }
-                                    }}
-                                    className="w-32 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2.5 py-1 text-xs font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                                  />
+                                      min={entry.constraints?.min ?? undefined}
+                                      max={entry.constraints?.max ?? undefined}
+                                      aria-label={entry.key}
+                                      value={entry.value.value}
+                                      onChange={(e) => {
+                                        const parsedNum =
+                                          entry.value.type === "int"
+                                            ? parseInt(e.target.value, 10)
+                                            : parseFloat(e.target.value);
+                                        if (!Number.isNaN(parsedNum)) {
+                                          updateEntry(
+                                            entry.path,
+                                            entry.value.type === "int"
+                                              ? { type: "int", value: parsedNum }
+                                              : {
+                                                  type: "float",
+                                                  value: parsedNum,
+                                                }
+                                          );
+                                        }
+                                      }}
+                                      className="w-32 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2.5 py-1 text-xs font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                                    />
+                                  </div>
                                 )}
 
-                                {entry.value.type === "string" && (
-                                  <input
-                                    type="text"
-                                    aria-label={entry.key}
-                                    value={entry.value.value}
-                                    onChange={(e) =>
-                                      updateEntry(entry.path, {
-                                        type: "string",
-                                        value: e.target.value,
-                                      })
-                                    }
-                                    className="w-56 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2.5 py-1 text-xs font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                                  />
-                                )}
+                                {entry.value.type === "string" &&
+                                  (entry.constraints?.allowed_values &&
+                                  entry.constraints.allowed_values.length > 0 ? (
+                                    <select
+                                      aria-label={entry.key}
+                                      value={entry.value.value}
+                                      onChange={(e) =>
+                                        updateEntry(entry.path, {
+                                          type: "string",
+                                          value: e.target.value,
+                                        })
+                                      }
+                                      className="w-56 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2.5 py-1 text-xs font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                                    >
+                                      {entry.constraints.allowed_values.map(
+                                        (opt) => (
+                                          <option key={opt} value={opt}>
+                                            {opt}
+                                          </option>
+                                        )
+                                      )}
+                                    </select>
+                                  ) : (
+                                    <input
+                                      type="text"
+                                      aria-label={entry.key}
+                                      value={entry.value.value}
+                                      onChange={(e) =>
+                                        updateEntry(entry.path, {
+                                          type: "string",
+                                          value: e.target.value,
+                                        })
+                                      }
+                                      className="w-56 bg-[var(--bg-well)] border border-[var(--border-strong)] rounded px-2.5 py-1 text-xs font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                                    />
+                                  ))}
 
                                 {entry.value.type === "list" && (
                                   <div className="w-64 space-y-1.5">
@@ -536,21 +579,19 @@ export function ConfigEditor({
                 </div>
               </div>
             ) : (
-              <textarea
-                value={rawText}
-                onChange={(e) => {
-                  setRawText(e.target.value);
-                  setDirty(true);
-                }}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-                    e.preventDefault();
-                    handleSave();
-                  }
-                }}
-                spellCheck={false}
-                className="flex-1 w-full bg-[var(--bg-well)] text-[var(--ink-2)] font-mono text-xs p-4 resize-none focus:outline-none select-text"
-              />
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <CodeMirror
+                  value={rawText}
+                  height="100%"
+                  theme={oneDark}
+                  extensions={parsed.format === "json" ? [json()] : []}
+                  onChange={(val) => {
+                    setRawText(val);
+                    setDirty(true);
+                  }}
+                  style={{ height: "100%", fontSize: "12px" }}
+                />
+              </div>
             )}
           </>
         )}

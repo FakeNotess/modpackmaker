@@ -235,7 +235,7 @@ export const PackSettingsPage = memo(function PackSettingsPage({
             className="btn-tactile px-3 py-1.5 rounded-[3px] border border-[var(--border-strong)] bg-[var(--bg-well)] hover:bg-[var(--surface-hover)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
           >
             <RefreshCw className="w-3.5 h-3.5 text-[var(--accent)]" />
-            <span>Sync mods/ from pack.lock</span>
+            <span>Sync mods/ from index.toml</span>
           </button>
           <button
             type="button"
