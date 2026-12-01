@@ -20,7 +20,6 @@ import {
   FileCode2,
   FilePlus,
   FileSearch,
-  FlaskConical,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -47,6 +46,7 @@ import { BalanceWorkbench } from "./components/BalanceWorkbench";
 import { BottomPanel, BottomTab, DiagnosticItem } from "./components/BottomPanel";
 import { MigrationAssistant } from "./components/MigrationAssistant";
 import { PackSettingsPage } from "./components/PackSettingsPage";
+import { TestingAutomationPanel } from "./components/TestingAutomationPanel";
 import { CommandPalette, PaletteCommand } from "./components/CommandPalette";
 import {
   ContextMenu,
@@ -3423,85 +3423,51 @@ function App() {
                   </div>
                 )}
 
-                {/* Smoke Test & Auto-Bisect UI Wizard */}
-                <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
-                  <div className="flex items-center gap-2">
-                    <FlaskConical className="w-4 h-4 text-[var(--accent)]" />
-                    <div>
-                      <h3 className="text-sm font-semibold text-[var(--ink-2)]">
-                        Headless Server Smoke Test &amp; Auto-Bisect
-                      </h3>
-                      <p className="text-xs text-[var(--muted)]">
-                        Verify your pack boots cleanly or automatically isolate
-                        a crashing mod via binary search.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2 text-xs">
-                    <input
-                      type="text"
-                      value={serverJarPath}
-                      onChange={(e) => setServerJarPath(e.target.value)}
-                      placeholder="Path to server .jar…"
-                      className="flex-1 min-w-48 bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-[var(--ink-2)]"
-                    />
-                    <button
-                      type="button"
-                      onClick={handlePickServerJar}
-                      className="px-3 py-1.5 rounded border border-[var(--border-strong)] hover:bg-[var(--surface-2)] text-[var(--ink-2)]"
-                    >
-                      Browse .jar…
-                    </button>
-                    {javaRuntimes.length > 0 && (
-                      <select
-                        aria-label="Select Java runtime"
-                        value={selectedJava}
-                        onChange={(e) => setSelectedJava(e.target.value)}
-                        className="bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 text-[var(--ink-2)]"
-                      >
-                        <option value="">Auto Java</option>
-                        {javaRuntimes.map((j) => (
-                          <option key={j.path} value={j.path}>
-                            Java {j.major_version ?? "?"} ({j.version})
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettingsTab("java");
-                        setSettingsOpen(true);
-                      }}
-                      className="px-2.5 py-1.5 rounded border border-[var(--border-strong)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--ink)]"
-                    >
-                      Manage Java ({javaRuntimes.length})…
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleRunSmokeTest}
-                      disabled={!serverJarPath.trim()}
-                      className="px-3.5 py-1.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-xs font-semibold text-[var(--accent-ink)]"
-                    >
-                      Run Smoke Test
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleRunBisect}
-                      disabled={!serverJarPath.trim()}
-                      className="px-3.5 py-1.5 rounded border border-[var(--danger-line)] bg-[var(--danger-soft)] hover:bg-amber-600/25 disabled:opacity-40 text-xs font-semibold text-[var(--danger)]"
-                    >
-                      Auto-Bisect Crash
-                    </button>
-                  </div>
-                  {testOutput && (
-                    <div className="p-2.5 rounded bg-[var(--bg-well)] border border-[var(--border)] font-mono text-xs text-[var(--ink-2)]">
-                      {testOutput}
-                    </div>
-                  )}
-                </div>
+                {/* Friendly Testing & Crash Automation Panel */}
+                <TestingAutomationPanel
+                  workspacePath={workspace.path}
+                  mcVersion={workspace.manifest.mc_version}
+                  enabledModCount={
+                    workspace.manifest.mods.filter((m) => m.enabled).length
+                  }
+                  detectedRootJars={workspace.tree
+                    .filter(
+                      (n) => !n.is_dir && n.name.toLowerCase().endsWith(".jar")
+                    )
+                    .map((n) => n.relative_path)}
+                  javaRuntimes={javaRuntimes}
+                  serverJarPath={serverJarPath}
+                  onServerJarChange={setServerJarPath}
+                  selectedJava={selectedJava}
+                  onSelectedJavaChange={setSelectedJava}
+                  onManageJava={() => {
+                    setSettingsTab("java");
+                    setSettingsOpen(true);
+                  }}
+                  onDisableCulpritMod={(culprit) => {
+                    const locked = workspace.lock?.locked_mods.find(
+                      (l) =>
+                        l.filename.toLowerCase() === culprit.toLowerCase() ||
+                        l.slug.toLowerCase() === culprit.toLowerCase()
+                    );
+                    const targetSlug =
+                      locked?.slug ??
+                      workspace.manifest?.mods.find(
+                        (m) =>
+                          m.slug.toLowerCase() === culprit.toLowerCase() ||
+                          m.name.toLowerCase() === culprit.toLowerCase()
+                      )?.slug;
+                    if (targetSlug) {
+                      handleToggleMod(targetSlug, false);
+                    } else {
+                      pushToast(
+                        "info",
+                        `Disable ${culprit} manually in mods/ (not tracked in pack.lock)`
+                      );
+                    }
+                  }}
+                  onNotify={(kind, msg) => pushToast(kind, msg)}
+                />
 
                 <div className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3">
                   <div className="flex items-center justify-between">
