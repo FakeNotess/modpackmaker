@@ -1,3 +1,5 @@
+AI notice: the UI of the program is quite vibecoded, and these docs are AI-generated for the time being.
+
 # Modpack Studio
 
 A native, zero-setup desktop **Modpack IDE, CLI, and MCP Server** for Minecraft modpack creators. Built with **Rust**, **Tauri v2**, **React 19**, **TypeScript**, **Zustand**, and **CodeMirror 6**.
