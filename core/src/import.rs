@@ -34,14 +34,17 @@ pub async fn import_modpack_archive(
 
     let has_mrpack = zip.by_name("modrinth.index.json").is_ok();
     let has_cf = zip.by_name("manifest.json").is_ok();
+    let has_mmc = zip.by_name("mmc-pack.json").is_ok();
 
     if has_mrpack {
         import_mrpack(&mut zip, target_dir).await
     } else if has_cf {
         import_curseforge_zip(&mut zip, target_dir)
+    } else if has_mmc {
+        import_multimc_zip(&mut zip, target_dir)
     } else {
         Err(CoreError::Other(
-            "Archive is neither a valid .mrpack (missing modrinth.index.json) nor CurseForge .zip (missing manifest.json)."
+            "Archive is not a valid .mrpack, CurseForge .zip, or MultiMC/Prism .zip (missing modrinth.index.json, manifest.json, or mmc-pack.json)."
                 .to_string(),
         ))
     }
@@ -289,6 +292,107 @@ fn import_curseforge_zip(
         workspace_path: target_dir.display().to_string(),
         pack_name: name,
         mod_count: manifest.mods.len(),
+        override_files,
+    })
+}
+
+fn import_multimc_zip(
+    zip: &mut ZipArchive<std::fs::File>,
+    target_dir: &Path,
+) -> Result<ImportOutcome> {
+    let mut mmc_str = String::new();
+    zip.by_name("mmc-pack.json")
+        .map_err(|e| CoreError::Other(e.to_string()))?
+        .read_to_string(&mut mmc_str)?;
+    let mmc: serde_json::Value = serde_json::from_str(&mmc_str)?;
+
+    let mut mc_version = "1.21.1".to_string();
+    let mut loader = ModLoader::Fabric;
+    let mut loader_version: Option<String> = None;
+
+    if let Some(comps) = mmc.get("components").and_then(|c| c.as_array()) {
+        for comp in comps {
+            let uid = comp.get("uid").and_then(|u| u.as_str()).unwrap_or("");
+            let ver = comp.get("version").and_then(|v| v.as_str()).map(ToString::to_string);
+            match uid {
+                "net.minecraft" => {
+                    if let Some(v) = ver {
+                        mc_version = v;
+                    }
+                }
+                "net.fabricmc.fabric-loader" => {
+                    loader = ModLoader::Fabric;
+                    loader_version = ver;
+                }
+                "net.neoforged" => {
+                    loader = ModLoader::NeoForge;
+                    loader_version = ver;
+                }
+                "net.minecraftforge" => {
+                    loader = ModLoader::Forge;
+                    loader_version = ver;
+                }
+                "org.quiltmc.quilt-loader" => {
+                    loader = ModLoader::Quilt;
+                    loader_version = ver;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut name = "Imported MultiMC Instance".to_string();
+    if let Ok(mut cfg_entry) = zip.by_name("instance.cfg") {
+        let mut cfg_str = String::new();
+        if cfg_entry.read_to_string(&mut cfg_str).is_ok() {
+            let _ = std::fs::write(target_dir.join("instance.cfg"), &cfg_str);
+            for line in cfg_str.lines() {
+                if let Some(v) = line.strip_prefix("name=") {
+                    if !v.trim().is_empty() {
+                        name = v.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut override_files = extract_overrides(zip, ".minecraft/", target_dir)?;
+    override_files += extract_overrides(zip, "minecraft/", target_dir)?;
+
+    let manifest = PackManifest {
+        name: name.clone(),
+        version: "0.1.0".to_string(),
+        author: String::new(),
+        description: String::new(),
+        mc_version: mc_version.clone(),
+        loader,
+        loader_version,
+        mods: Vec::new(),
+    };
+    let lock = PackLock {
+        mc_version,
+        loader,
+        locked_mods: Vec::new(),
+    };
+    if !PackManifest::path_in(target_dir).is_file() {
+        manifest.save(target_dir)?;
+        lock.save(target_dir)?;
+    }
+
+    let mod_count = std::fs::read_dir(target_dir.join("mods"))
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".jar"))
+                .count()
+        })
+        .unwrap_or(0);
+
+    Ok(ImportOutcome {
+        workspace_path: target_dir.display().to_string(),
+        pack_name: name,
+        mod_count,
         override_files,
     })
 }

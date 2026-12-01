@@ -111,6 +111,12 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
   const [bisectResult, setBisectResult] = useState<BisectResult | null>(null);
   const [suiteReport, setSuiteReport] = useState<SuiteRunReport | null>(null);
   const [runningSuite, setRunningSuite] = useState<string | null>(null);
+  const [bisectOracleKind, setBisectOracleKind] = useState<
+    "crash" | "log_regex" | "mspt" | "missing_id"
+  >("crash");
+  const [bisectPattern, setBisectPattern] = useState("Exception ticking world");
+  const [bisectMaxMspt, setBisectMaxMspt] = useState<number>(45);
+  const [bisectTargetId, setBisectTargetId] = useState("minecraft:diamond_sword");
   const [automationOpen, setAutomationOpen] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -201,6 +207,15 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
       );
     }
     try {
+      const oraclePayload =
+        bisectOracleKind === "log_regex"
+          ? { kind: "log_regex", pattern: bisectPattern.trim() || "Exception" }
+          : bisectOracleKind === "mspt"
+            ? { kind: "mspt", max_mspt: bisectMaxMspt || 45 }
+            : bisectOracleKind === "missing_id"
+              ? { kind: "missing_id", target_id: bisectTargetId.trim() }
+              : { kind: "crash" };
+
       const res = useCustomJar
         ? await invoke<BisectResult>("run_bisect_cmd", {
             path: workspacePath,
@@ -208,8 +223,9 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
             javaBin: selectedJava.trim() || null,
             timeoutSecs,
           })
-        : await invoke<BisectResult>("run_auto_bisect_cmd", {
+        : await invoke<BisectResult>("run_auto_bisect_oracle_cmd", {
             path: workspacePath,
+            oracle: oraclePayload,
             javaBin: selectedJava.trim() || null,
             timeoutSecs,
           });
@@ -429,8 +445,56 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
                 </span>
               </div>
               <p className="text-[11px] text-[var(--muted)] leading-relaxed">
-                Disables half your mods repeatedly to pinpoint which mod causes a startup crash, then restores your full mod list automatically.
+                DAG-aware binary search that keeps hard dependencies enabled while isolating crashing, lagging, or misbehaving mods.
               </p>
+              {!useCustomJar && (
+                <div className="pt-1 space-y-1.5">
+                  <select
+                    aria-label="Bisect symptom oracle"
+                    value={bisectOracleKind}
+                    onChange={(e) =>
+                      setBisectOracleKind(
+                        e.target.value as "crash" | "log_regex" | "mspt" | "missing_id"
+                      )
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1 text-[11px] text-[var(--ink)]"
+                  >
+                    <option value="crash">Oracle: Boot Crash / Mixin Failure</option>
+                    <option value="log_regex">Oracle: Custom Log Pattern Match</option>
+                    <option value="mspt">Oracle: MSPT Tick-Lag Threshold</option>
+                    <option value="missing_id">Oracle: Missing Item / Recipe ID</option>
+                  </select>
+                  {bisectOracleKind === "log_regex" && (
+                    <input
+                      type="text"
+                      value={bisectPattern}
+                      onChange={(e) => setBisectPattern(e.target.value)}
+                      placeholder="Log error text to detect…"
+                      className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1 font-mono text-[11px] text-[var(--ink)]"
+                    />
+                  )}
+                  {bisectOracleKind === "mspt" && (
+                    <input
+                      type="number"
+                      min={10}
+                      max={200}
+                      value={bisectMaxMspt}
+                      onChange={(e) => setBisectMaxMspt(Number(e.target.value) || 45)}
+                      placeholder="Max MSPT (e.g. 45)"
+                      className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1 font-mono text-[11px] text-[var(--ink)]"
+                    />
+                  )}
+                  {bisectOracleKind === "missing_id" && (
+                    <input
+                      type="text"
+                      value={bisectTargetId}
+                      onChange={(e) => setBisectTargetId(e.target.value)}
+                      placeholder="Item/Recipe ID that must exist…"
+                      className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-[3px] px-2 py-1 font-mono text-[11px] text-[var(--ink)]"
+                    />
+                  )}
+                </div>
+              )}
             </div>
             <button
               type="button"

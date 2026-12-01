@@ -11,6 +11,7 @@ pub mod export;
 pub mod forensics;
 pub mod git;
 pub mod import;
+pub mod instance_tools;
 pub mod java;
 pub mod logs;
 pub mod manifest;

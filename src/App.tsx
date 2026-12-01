@@ -58,6 +58,10 @@ import {
 } from "./components/ContextMenu";
 import { DependencyGraph } from "./components/DependencyGraph";
 import { DiffViewer, FileDiffEntry } from "./components/DiffViewer";
+import {
+  GitSourceControlPanel,
+  type GitStatusInfo,
+} from "./components/GitSourceControlPanel";
 import { ModDetailsDrawer } from "./components/ModDetailsDrawer";
 import {
   ModpackEditors,
@@ -175,12 +179,6 @@ interface PackModEntry {
   enabled: boolean;
   tags?: string[];
   note?: string;
-}
-
-interface GitStatusInfo {
-  is_repo: boolean;
-  branch: string;
-  changes: string[];
 }
 
 interface PackManifest {
@@ -352,7 +350,6 @@ function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [gitInfo, setGitInfo] = useState<GitStatusInfo | null>(null);
-  const [commitMsg, setCommitMsg] = useState("");
   const [serverJarPath, setServerJarPath] = useState("");
   const [selectedJava, setSelectedJava] = useState("");
   const [testOutput, setTestOutput] = useState<string | null>(null);
@@ -887,21 +884,15 @@ function App() {
     }
   }
 
-  async function handleGitCommit() {
-    if (!workspace || !commitMsg.trim()) return;
+  async function refreshGitStatus() {
+    if (!workspace) return;
     try {
-      await invoke<string>("git_commit_cmd", {
-        path: workspace.path,
-        message: commitMsg,
-      });
-      setCommitMsg("");
       const info = await invoke<GitStatusInfo>("git_status_cmd", {
         path: workspace.path,
       });
       setGitInfo(info);
-      pushToast("success", "Committed changes to Git");
     } catch (err) {
-      pushToast("error", `Git commit failed: ${err}`);
+      pushToast("error", `Git status failed: ${err}`);
     }
   }
 
@@ -1472,7 +1463,7 @@ function App() {
   }
 
   function openModContextMenu(e: React.MouseEvent, m: PackModEntry) {
-    openContextMenu(e, [
+    const items: ContextMenuItem[] = [
       {
         id: "toggle",
         label: m.enabled ? "Disable Mod (.disabled)" : "Enable Mod (.jar)",
@@ -1512,13 +1503,124 @@ function App() {
         },
       },
       {
-        id: "remove",
-        label: `Remove ${m.name}`,
-        danger: true,
+        id: "open-pw",
+        label: `Open mods/${m.slug}.pw.toml`,
+        onClick: () => {
+          setViewMode("ide");
+          handleOpenFile(`mods/${m.slug}.pw.toml`);
+        },
+      },
+      {
+        id: "copy-slug",
+        label: `Copy Slug (${m.slug})`,
+        onClick: () => {
+          navigator.clipboard?.writeText(m.slug);
+          pushToast("info", `Copied ${m.slug}`);
+        },
+      },
+    ];
+    if (m.platform === "curseforge") {
+      items.push({
+        id: "open-cf-app",
+        label: "Open in CurseForge App",
+        onClick: () => {
+          invoke("open_curseforge_mod_cmd", {
+            projectIdOrSlug: m.project_id || m.slug,
+            fileId: null,
+          }).catch((err) => pushToast("error", `CurseForge launch failed: ${err}`));
+        },
+      });
+    }
+    items.push({
+      id: "remove",
+      label: `Remove ${m.name}`,
+      danger: true,
+      separatorBefore: true,
+      onClick: () => handleRemoveMod(m.project_id),
+    });
+    openContextMenu(e, items);
+  }
+
+  function openInstanceContextMenu(e: React.MouseEvent, inst: DetectedInstance) {
+    openContextMenu(e, [
+      {
+        id: "open-inst",
+        label: `Open "${inst.name}"`,
+        onClick: () =>
+          handleOpenWorkspace(inst.path, {
+            name: inst.name,
+            mc: inst.mc_version,
+            loader: inst.loader,
+          }),
+      },
+      {
+        id: "reveal-inst",
+        label: "Reveal in File Explorer",
         separatorBefore: true,
-        onClick: () => handleRemoveMod(m.project_id),
+        onClick: () => handleRevealInExplorer(inst.path),
+      },
+      {
+        id: "copy-inst-path",
+        label: "Copy Folder Path",
+        onClick: () => {
+          navigator.clipboard?.writeText(inst.path);
+          pushToast("info", `Copied ${inst.path}`);
+        },
       },
     ]);
+  }
+
+  function openSearchResultContextMenu(e: React.MouseEvent, p: Project) {
+    const items: ContextMenuItem[] = [
+      {
+        id: "install",
+        label: `Install ${p.name}`,
+        onClick: () =>
+          contentType === "mod"
+            ? handleAddMod(p.slug, p.platform)
+            : handleInstallAsset(p.slug),
+      },
+    ];
+    if (contentType === "mod") {
+      items.push({
+        id: "details",
+        label: "Inspect Details & Versions",
+        onClick: () => setDetailsProject(p),
+      });
+    }
+    if (p.platform === "curseforge") {
+      items.push({
+        id: "open-cf",
+        label: "Open in CurseForge App",
+        separatorBefore: true,
+        onClick: () => {
+          invoke("open_curseforge_mod_cmd", {
+            projectIdOrSlug: p.id || p.slug,
+            fileId: null,
+          }).catch((err) => pushToast("error", `CurseForge launch failed: ${err}`));
+        },
+      });
+    }
+    items.push(
+      {
+        id: "copy-slug",
+        label: `Copy Slug (${p.slug})`,
+        separatorBefore: p.platform !== "curseforge",
+        onClick: () => {
+          navigator.clipboard?.writeText(p.slug);
+          pushToast("info", `Copied ${p.slug}`);
+        },
+      },
+      {
+        id: "copy-url",
+        label: "Copy Project URL",
+        onClick: () => {
+          navigator.clipboard?.writeText(p.url);
+          pushToast("info", `Copied ${p.url}`);
+        },
+      }
+    );
+    openContextMenu(e, items);
   }
 
   function openTabContextMenu(e: React.MouseEvent, tab: OpenFileTab) {
@@ -1553,6 +1655,26 @@ function App() {
           }).catch((err) => pushToast("error", `Open failed: ${err}`));
         },
       },
+      {
+        id: "reveal-tab",
+        label: "Reveal in File Explorer",
+        onClick: () =>
+          handleRevealInExplorer(
+            `${workspace.path}\\${tab.relativePath.replace(/\//g, "\\")}`
+          ),
+      },
+      ...(isContextualDrawerSupported(tab.relativePath)
+        ? [
+            {
+              id: "toggle-split",
+              label: "Toggle Contextual Split Form",
+              onClick: () => {
+                setActiveTabPath(tab.relativePath);
+                setSessionDrawerDismissed((prev) => !prev);
+              },
+            },
+          ]
+        : []),
       {
         id: "close",
         label: "Close Tab",
@@ -2430,6 +2552,7 @@ function App() {
                     {filteredInstances.map((inst) => (
                       <div
                         key={inst.path}
+                        onContextMenu={(e) => openInstanceContextMenu(e, inst)}
                         className="group rounded-[4px] border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)] transition-colors flex items-stretch overflow-hidden border-l-2 border-l-transparent hover:border-l-[var(--accent)]"
                       >
                         <button
@@ -3188,6 +3311,7 @@ function App() {
                       return (
                         <div
                           key={`${p.platform}-${p.id}`}
+                          onContextMenu={(e) => openSearchResultContextMenu(e, p)}
                           className="p-3.5 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--border-strong)] flex items-center justify-between gap-4"
                         >
                           <button
@@ -3350,6 +3474,7 @@ function App() {
                     {workspace.snapshots.map((s) => (
                       <div
                         key={s.id}
+                        onContextMenu={(e) => openSnapshotContextMenu(e, s)}
                         className="px-4 py-3 flex items-center justify-between gap-3"
                       >
                         <div className="min-w-0">
@@ -3485,6 +3610,41 @@ function App() {
                     <p className="text-xs text-[var(--muted)]">
                       Copies server-compatible jars, configs, kubejs, datapacks,
                       and eula.txt.
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const out = await save({
+                        defaultPath: `${workspace.manifest?.name.replace(/\s+/g, "_") ?? "pack"}-multimc.zip`,
+                        filters: [{ name: "MultiMC / Prism Instance ZIP", extensions: ["zip"] }],
+                      });
+                      if (!out || typeof out !== "string") return;
+                      try {
+                        const res = await invoke<{
+                          output_path: string;
+                          mod_count: number;
+                          override_files: number;
+                        }>("export_multimc_zip_cmd", {
+                          path: workspace.path,
+                          outputPath: out,
+                          includeSaves: false,
+                        });
+                        pushToast(
+                          "success",
+                          `Exported MultiMC/Prism ZIP (${res.mod_count} mods, ${res.override_files} files)`
+                        );
+                      } catch (err) {
+                        pushToast("error", `MultiMC export failed: ${err}`);
+                      }
+                    }}
+                    className="text-left p-4 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent-line)] transition-colors space-y-1.5"
+                  >
+                    <div className="font-semibold text-sm text-[var(--ink)]">
+                      MultiMC / Prism Instance (.zip)
+                    </div>
+                    <p className="text-xs text-[var(--muted)]">
+                      Portable drag-and-drop archive with instance.cfg, mmc-pack.json, and .minecraft/.
                     </p>
                   </button>
                   <button
@@ -3935,6 +4095,7 @@ function App() {
                   {searchResults.map((p) => (
                     <div
                       key={`${p.platform}-${p.id}`}
+                      onContextMenu={(e) => openSearchResultContextMenu(e, p)}
                       className="p-2 rounded border border-[var(--border)] bg-[var(--bg-well)] flex items-center justify-between gap-2"
                     >
                       <button
@@ -4091,64 +4252,35 @@ function App() {
                 </div>
               )}
               {ideTab === "git" && (
-                <div className="space-y-3">
-                  {!gitInfo?.is_repo ? (
-                    <div className="p-2 space-y-2">
-                      <p className="text-[var(--muted)]">
-                        Track <code className="text-[var(--ink-2)]">pack.toml</code>,{" "}
-                        <code className="text-[var(--ink-2)]">config/</code>, and{" "}
-                        <code className="text-[var(--ink-2)]">kubejs/</code> with a
-                        modpack-ready <code className="text-[var(--ink-2)]">.gitignore</code>.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleGitInit}
-                        className="w-full py-1.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold font-medium"
-                      >
-                        Initialize Git Repo
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="px-1 flex items-center justify-between text-[11px] text-[var(--muted)]">
-                        <span>Branch: {gitInfo.branch || "HEAD"}</span>
-                        <span>{gitInfo.changes.length} changed</span>
-                      </div>
-                      <div className="space-y-1.5">
-                        <input
-                          type="text"
-                          value={commitMsg}
-                          onChange={(e) => setCommitMsg(e.target.value)}
-                          onKeyDown={(e) => e.key === "Enter" && handleGitCommit()}
-                          placeholder="Commit message…"
-                          className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1.5 text-[var(--ink-2)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleGitCommit}
-                          disabled={!commitMsg.trim()}
-                          className="w-full py-1.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-[var(--accent-ink)] font-medium"
-                        >
-                          Stage All &amp; Commit
-                        </button>
-                      </div>
-                      <div className="space-y-0.5 font-mono text-[11px]">
-                        {gitInfo.changes.length === 0 ? (
-                          <p className="text-[var(--faint)] px-1">Working tree clean.</p>
-                        ) : (
-                          gitInfo.changes.map((line, i) => (
-                            <div
-                              key={i}
-                              className="px-1.5 py-0.5 rounded bg-[var(--bg-well)] text-[var(--ink-2)] truncate"
-                            >
-                              {line}
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
+                <GitSourceControlPanel
+                  workspacePath={workspace.path}
+                  gitInfo={gitInfo}
+                  onGitInfoChange={setGitInfo}
+                  onRefresh={refreshGitStatus}
+                  onInitRepo={handleGitInit}
+                  onOpenFile={(rel) => void handleOpenFile(rel)}
+                  onViewDiff={(diff, staged) => {
+                    setConfigDiffState({
+                      snapshotId: `${staged ? "git-staged" : "git"}:${diff.path}`,
+                      diffs: [
+                        {
+                          relative_path: diff.path,
+                          status:
+                            diff.before === ""
+                              ? "added"
+                              : diff.after === ""
+                                ? "removed"
+                                : "modified",
+                          before: diff.before,
+                          after: diff.after,
+                        },
+                      ],
+                    });
+                    setCenterCanvas("diff");
+                  }}
+                  onStatusMessage={(msg) => pushToast("success", msg)}
+                  onErrorMessage={(err) => pushToast("error", err)}
+                />
               )}
               {ideTab === "snapshots" && (
                 <div className="space-y-2">

@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   Upload,
 } from "lucide-react";
+import { ContextMenu, ContextMenuItem, ContextMenuState } from "./ContextMenu";
 
 interface LogFileInfo {
   relative_path: string;
@@ -63,6 +64,7 @@ export function Tier1CrashForensicsCard({
   const [dragging, setDragging] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pastedText, setPastedText] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   async function refreshLogs(autoAnalyzeNewest = false) {
@@ -386,6 +388,36 @@ export function Tier1CrashForensicsCard({
                   {report.suspects.map((s, idx) => (
                     <div
                       key={`${s.mod_slug}-${idx}`}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        const items: ContextMenuItem[] = [
+                          {
+                            id: "copy-suspect",
+                            label: `Copy Mod Slug (${s.mod_slug})`,
+                            onClick: () => {
+                              navigator.clipboard?.writeText(s.mod_slug);
+                              onNotify("info", `Copied ${s.mod_slug}`);
+                            },
+                          },
+                        ];
+                        if (onOpenFileInIde && s.pw_toml_path) {
+                          items.push({
+                            id: "open-pw",
+                            label: `Open ${s.pw_toml_path} in IDE`,
+                            onClick: () => onOpenFileInIde(s.pw_toml_path),
+                          });
+                        }
+                        if (onDisableMod) {
+                          items.push({
+                            id: "disable-suspect",
+                            label: `Disable ${s.mod_slug}`,
+                            danger: true,
+                            separatorBefore: true,
+                            onClick: () => onDisableMod(s.mod_slug),
+                          });
+                        }
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items });
+                      }}
                       className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0">
@@ -417,6 +449,7 @@ export function Tier1CrashForensicsCard({
           </div>
         )}
       </div>
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div>
   );
 }

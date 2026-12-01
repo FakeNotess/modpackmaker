@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ExternalEditor } from "./ConfigEditor";
+import { ContextMenu, ContextMenuItem, ContextMenuState } from "./ContextMenu";
 
 export type BottomTab = "problems" | "logs" | "terminal";
 
@@ -96,6 +97,7 @@ export function BottomPanel({
   const [culpritReport, setCulpritReport] = useState<Tier1ForensicsReport | null>(null);
   const [logLevelFilter, setLogLevelFilter] = useState<string>("all");
   const [logSearch, setLogSearch] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
   const logFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -318,6 +320,34 @@ export function BottomPanel({
             diagnostics.map((d, idx) => (
               <div
                 key={idx}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  const items: ContextMenuItem[] = [
+                    {
+                      id: "copy-diag",
+                      label: "Copy Diagnostic Message",
+                      onClick: () => {
+                        navigator.clipboard?.writeText(`[${d.source}] ${d.message}`);
+                        onStatus("Copied diagnostic message");
+                      },
+                    },
+                    {
+                      id: "refresh-ws",
+                      label: "Re-check Workspace",
+                      onClick: onRefreshWorkspace,
+                    },
+                  ];
+                  if (d.related_mod && onDisableMod) {
+                    items.push({
+                      id: "disable-rel",
+                      label: `Disable ${d.related_mod}`,
+                      danger: true,
+                      separatorBefore: true,
+                      onClick: () => onDisableMod(d.related_mod!),
+                    });
+                  }
+                  setCtxMenu({ x: e.clientX, y: e.clientY, items });
+                }}
                 className="p-2 rounded border border-[var(--border)] bg-[var(--bg-well)]"
               >
                 <div className="flex items-center gap-2">
@@ -688,6 +718,7 @@ export function BottomPanel({
           </div>
         </div>
       )}
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div>
   );
 }

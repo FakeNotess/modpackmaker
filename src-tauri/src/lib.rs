@@ -22,8 +22,18 @@ use modpack_core::export::{
 use modpack_core::forensics::{
     analyze_log_text_tier1, analyze_log_tier1, Tier1ForensicsReport,
 };
-use modpack_core::git::{git_commit_all, git_init_modpack, git_status, GitStatusInfo};
+use modpack_core::git::{
+    git_checkout_branch, git_commit_all, git_commit_staged, git_discard_file, git_file_diff,
+    git_init_modpack, git_pull, git_push, git_stage_all, git_stage_file, git_stash_pop,
+    git_stash_push, git_status, git_unstage_all, git_unstage_file, GitFileDiff, GitStatusInfo,
+};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
+use modpack_core::instance_tools::{
+    backup_world_zip, clone_instance, export_multimc_zip, list_instance_assets,
+    list_instance_worlds, load_instance_settings, save_instance_settings, toggle_instance_asset,
+    CloneInstanceOptions, CloneInstanceOutcome, InstanceAssetInfo, InstanceLaunchSettings,
+    WorldSaveInfo,
+};
 use modpack_core::java::{
     detect_java_installations, download_java_runtime_with_progress, run_auto_smoke_test,
     run_server_smoke_test, JavaInstallation, SmokeTestResult,
@@ -280,6 +290,91 @@ fn export_mrpack_cmd(
     side: Side,
 ) -> Result<ExportOutcome, String> {
     export_mrpack(&PathBuf::from(path), &PathBuf::from(output_path), side)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_instance_settings_cmd(path: String) -> InstanceLaunchSettings {
+    load_instance_settings(&PathBuf::from(path))
+}
+
+#[tauri::command]
+fn save_instance_settings_cmd(
+    path: String,
+    settings: InstanceLaunchSettings,
+) -> Result<(), String> {
+    save_instance_settings(&PathBuf::from(path), &settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clone_instance_cmd(
+    source_path: String,
+    target_path: String,
+    new_name: String,
+    options: CloneInstanceOptions,
+) -> Result<CloneInstanceOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        clone_instance(
+            &PathBuf::from(source_path),
+            &PathBuf::from(target_path),
+            &new_name,
+            &options,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn export_multimc_zip_cmd(
+    path: String,
+    output_path: String,
+    include_saves: bool,
+) -> Result<ExportOutcome, String> {
+    export_multimc_zip(&PathBuf::from(path), &PathBuf::from(output_path), include_saves)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_instance_worlds_cmd(path: String) -> Result<Vec<WorldSaveInfo>, String> {
+    list_instance_worlds(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn backup_world_zip_cmd(
+    path: String,
+    world_name: String,
+    output_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup_world_zip(
+            &PathBuf::from(path),
+            &world_name,
+            &PathBuf::from(output_path),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_instance_assets_cmd(
+    path: String,
+    folder: String,
+) -> Result<Vec<InstanceAssetInfo>, String> {
+    list_instance_assets(&PathBuf::from(path), &folder).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_instance_asset_cmd(
+    path: String,
+    folder: String,
+    filename: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    toggle_instance_asset(&PathBuf::from(path), &folder, &filename, enabled)
         .map_err(|e| e.to_string())
 }
 
@@ -766,6 +861,78 @@ fn git_init_cmd(path: String) -> Result<GitStatusInfo, String> {
 #[tauri::command]
 fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
     git_commit_all(&PathBuf::from(path), &message).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_stage_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
+    git_stage_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_stage_all_cmd(path: String) -> Result<GitStatusInfo, String> {
+    git_stage_all(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_unstage_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
+    git_unstage_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_unstage_all_cmd(path: String) -> Result<GitStatusInfo, String> {
+    git_unstage_all(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_discard_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
+    git_discard_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_file_diff_cmd(path: String, rel_path: String, staged: bool) -> Result<GitFileDiff, String> {
+    git_file_diff(&PathBuf::from(path), &rel_path, staged).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_commit_staged_cmd(path: String, message: String, amend: bool) -> Result<String, String> {
+    git_commit_staged(&PathBuf::from(path), &message, amend).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_checkout_branch_cmd(
+    path: String,
+    branch_name: String,
+    create_new: bool,
+) -> Result<GitStatusInfo, String> {
+    git_checkout_branch(&PathBuf::from(path), &branch_name, create_new).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn git_pull_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_pull(&PathBuf::from(path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn git_push_cmd(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_push(&PathBuf::from(path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn git_stash_push_cmd(path: String, message: Option<String>) -> Result<String, String> {
+    git_stash_push(&PathBuf::from(path), message.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn git_stash_pop_cmd(path: String) -> Result<String, String> {
+    git_stash_pop(&PathBuf::from(path)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1303,6 +1470,14 @@ pub fn run() {
             update_mods_cmd,
             export_mrpack_cmd,
             export_curseforge_zip_cmd,
+            export_multimc_zip_cmd,
+            load_instance_settings_cmd,
+            save_instance_settings_cmd,
+            clone_instance_cmd,
+            list_instance_worlds_cmd,
+            backup_world_zip_cmd,
+            list_instance_assets_cmd,
+            toggle_instance_asset_cmd,
             add_curseforge_mod_cmd,
             open_curseforge_mod_cmd,
             detect_java_cmd,
@@ -1331,6 +1506,18 @@ pub fn run() {
             git_status_cmd,
             git_init_cmd,
             git_commit_cmd,
+            git_stage_file_cmd,
+            git_stage_all_cmd,
+            git_unstage_file_cmd,
+            git_unstage_all_cmd,
+            git_discard_file_cmd,
+            git_file_diff_cmd,
+            git_commit_staged_cmd,
+            git_checkout_branch_cmd,
+            git_pull_cmd,
+            git_push_cmd,
+            git_stash_push_cmd,
+            git_stash_pop_cmd,
             scan_studio_assets_cmd,
             scan_balance_audit_cmd,
             run_auto_headless_gear_dump_cmd,
