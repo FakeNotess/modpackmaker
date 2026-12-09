@@ -1,4 +1,4 @@
-use crate::diagnostics::{diagnose_workspace, DiagnosticItem};
+use crate::diagnostics_suite::{diagnose_workspace, DiagnosticItem};
 use crate::error::{CoreError, Result};
 use crate::manifest::{sha256_hex, PackManifest};
 use crate::server_runner::{

@@ -13,8 +13,9 @@ use modpack_core::config_editor::{
     ParsedConfig,
 };
 use modpack_core::curseforge::unified_search;
-use modpack_core::diagnostics::{diagnose_workspace, DiagnosticItem};
-use modpack_core::diagnostics_suite::{run_diagnostic_suites, SuiteRunReport};
+use modpack_core::diagnostics_suite::{
+    diagnose_workspace, run_diagnostic_suites, DiagnosticItem, SuiteRunReport,
+};
 use modpack_core::export::{
     export_curseforge_zip, export_mrpack, export_server_pack, generate_changelog_markdown,
     generate_modlist_markdown, ExportOutcome,
@@ -22,18 +23,8 @@ use modpack_core::export::{
 use modpack_core::forensics::{
     analyze_log_text_tier1, analyze_log_tier1, Tier1ForensicsReport,
 };
-use modpack_core::git::{
-    git_checkout_branch, git_commit_all, git_commit_staged, git_discard_file, git_file_diff,
-    git_init_modpack, git_pull, git_push, git_stage_all, git_stage_file, git_stash_pop,
-    git_stash_push, git_status, git_unstage_all, git_unstage_file, GitFileDiff, GitStatusInfo,
-};
+use modpack_core::git_init::{init_modpack_git, is_git_repo};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
-use modpack_core::instance_tools::{
-    backup_world_zip, clone_instance, export_multimc_zip, list_instance_assets,
-    list_instance_worlds, load_instance_settings, save_instance_settings, toggle_instance_asset,
-    CloneInstanceOptions, CloneInstanceOutcome, InstanceAssetInfo, InstanceLaunchSettings,
-    WorldSaveInfo,
-};
 use modpack_core::java::{
     detect_java_installations, download_java_runtime_with_progress, run_auto_smoke_test,
     run_server_smoke_test, JavaInstallation, SmokeTestResult,
@@ -55,19 +46,17 @@ use modpack_core::snapshot::{
     create_snapshot, diff_snapshot, diff_snapshot_files, list_snapshots, rollback_snapshot,
     FileDiffEntry, SnapshotDiff, SnapshotInfo,
 };
-use modpack_core::studio_editors::{scan_studio_assets, StudioAssetsSummary};
 use modpack_core::sync::{
     add_curseforge_mod, add_modrinth_mod, install_modrinth_asset, prune_orphan_mods, remove_mod,
     set_mod_meta, set_mod_pin, set_mod_side, sync_mods_dir, toggle_mod, update_all_mods,
     AddModOutcome, ModUpdateItem,
 };
 use modpack_core::workspace::{
-    create_workspace_dir, delete_workspace_path, detect_launcher_instances, list_workspace_tree,
-    read_workspace_file, scan_launchers, write_workspace_file, DetectedInstance,
-    LauncherScanResult, WorkspaceNode,
+    list_instance_assets, list_workspace_tree, read_workspace_file, scan_launchers,
+    toggle_instance_asset, InstanceAssetInfo, LauncherScanResult, WorkspaceNode,
 };
 use modpack_core::AppInfo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_shell::ShellExt;
@@ -111,16 +100,47 @@ pub struct WorkspaceSnapshot {
     pub tree: Vec<WorkspaceNode>,
     pub snapshots: Vec<SnapshotInfo>,
     pub diagnostics: Vec<DiagnosticItem>,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddModOpts {
+    pub path: String,
+    pub mod_id: String,
+    pub side: Side,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub version_pin: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SmokeTestOpts {
+    pub path: String,
+    #[serde(default)]
+    pub server_jar: Option<String>,
+    #[serde(default)]
+    pub java_bin: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BisectOpts {
+    pub path: String,
+    #[serde(default)]
+    pub server_jar: Option<String>,
+    #[serde(default)]
+    pub oracle: Option<BisectOracle>,
+    #[serde(default)]
+    pub java_bin: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 #[tauri::command]
 fn get_app_info() -> AppInfo {
     modpack_core::app_info()
-}
-
-#[tauri::command]
-fn list_detected_instances() -> Vec<DetectedInstance> {
-    detect_launcher_instances()
 }
 
 #[tauri::command]
@@ -180,6 +200,7 @@ async fn open_workspace(path: String) -> Result<WorkspaceSnapshot, String> {
             .and_then(|m| PackLock::load_or_empty(&dir, &m.mc_version, m.loader).ok());
         let snapshots = list_snapshots(&dir).unwrap_or_default();
         let diagnostics = diagnose_workspace(&dir);
+        let git_repo = is_git_repo(&dir);
 
         Ok(WorkspaceSnapshot {
             path,
@@ -188,6 +209,7 @@ async fn open_workspace(path: String) -> Result<WorkspaceSnapshot, String> {
             tree,
             snapshots,
             diagnostics,
+            is_git_repo: git_repo,
         })
     })
     .await
@@ -217,35 +239,32 @@ async fn adopt_workspace_cmd(
 }
 
 #[tauri::command]
-async fn search_mods(
-    query: String,
-    mc_version: Option<String>,
-    loader: Option<ModLoader>,
-) -> Result<Vec<Project>, String> {
-    unified_search(&query, mc_version.as_deref(), loader, 20)
-        .await
-        .map_err(|e| e.to_string())
-}
+async fn add_mod_cmd(app: AppHandle, opts: AddModOpts) -> Result<AddModOutcome, String> {
+    let dir = PathBuf::from(&opts.path);
+    let _ = create_snapshot(&dir, &format!("pre_add_{}", opts.mod_id));
 
-#[tauri::command]
-async fn add_mod_to_workspace(
-    app: AppHandle,
-    path: String,
-    mod_id: String,
-    side: Side,
-) -> Result<AddModOutcome, String> {
-    let dir = PathBuf::from(&path);
-    let _ = create_snapshot(&dir, &format!("pre_add_{mod_id}"));
+    if opts
+        .platform
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("curseforge"))
+    {
+        return install_curseforge_mod_internal(&app, &dir, &opts.mod_id, opts.side).await;
+    }
+
+    if let Some(pin) = opts.version_pin.as_deref().filter(|s| !s.trim().is_empty()) {
+        return add_modrinth_mod(&dir, &opts.mod_id, opts.side, Some(pin))
+            .await
+            .map_err(|e| e.to_string());
+    }
+
     // Primary: Modrinth. Cross-platform fallback: CurseForge -> mods/ if unavailable on Modrinth.
-    match add_modrinth_mod(&dir, &mod_id, side, None).await {
+    match add_modrinth_mod(&dir, &opts.mod_id, opts.side, None).await {
         Ok(outcome) => Ok(outcome),
-        Err(mr_err) => {
-            add_curseforge_mod_cmd(app, path, mod_id, side)
-                .await
-                .map_err(|cf_err| {
-                    format!("Not available on Modrinth ({mr_err}); CurseForge fallback: {cf_err}")
-                })
-        }
+        Err(mr_err) => install_curseforge_mod_internal(&app, &dir, &opts.mod_id, opts.side)
+            .await
+            .map_err(|cf_err| {
+                format!("Not available on Modrinth ({mr_err}); CurseForge fallback: {cf_err}")
+            }),
     }
 }
 
@@ -291,72 +310,6 @@ fn export_mrpack_cmd(
 ) -> Result<ExportOutcome, String> {
     export_mrpack(&PathBuf::from(path), &PathBuf::from(output_path), side)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn load_instance_settings_cmd(path: String) -> InstanceLaunchSettings {
-    load_instance_settings(&PathBuf::from(path))
-}
-
-#[tauri::command]
-fn save_instance_settings_cmd(
-    path: String,
-    settings: InstanceLaunchSettings,
-) -> Result<(), String> {
-    save_instance_settings(&PathBuf::from(path), &settings).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn clone_instance_cmd(
-    source_path: String,
-    target_path: String,
-    new_name: String,
-    options: CloneInstanceOptions,
-) -> Result<CloneInstanceOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        clone_instance(
-            &PathBuf::from(source_path),
-            &PathBuf::from(target_path),
-            &new_name,
-            &options,
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn export_multimc_zip_cmd(
-    path: String,
-    output_path: String,
-    include_saves: bool,
-) -> Result<ExportOutcome, String> {
-    export_multimc_zip(&PathBuf::from(path), &PathBuf::from(output_path), include_saves)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_instance_worlds_cmd(path: String) -> Result<Vec<WorldSaveInfo>, String> {
-    list_instance_worlds(&PathBuf::from(path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn backup_world_zip_cmd(
-    path: String,
-    world_name: String,
-    output_path: String,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        backup_world_zip(
-            &PathBuf::from(path),
-            &world_name,
-            &PathBuf::from(output_path),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -437,16 +390,12 @@ fn open_curseforge_mod_cmd(
     open_in_curseforge_app(&project_id_or_slug, file_id.as_deref())
 }
 
-#[tauri::command]
-async fn add_curseforge_mod_cmd(
-    app: AppHandle,
-    path: String,
-    mod_id: String,
+async fn install_curseforge_mod_internal(
+    app: &AppHandle,
+    dir: &std::path::Path,
+    mod_id: &str,
     side: Side,
 ) -> Result<AddModOutcome, String> {
-    let dir = PathBuf::from(&path);
-    let _ = create_snapshot(&dir, &format!("pre_add_cf_{mod_id}"));
-
     let has_api_key = std::env::var("CURSEFORGE_API_KEY")
         .ok()
         .map(|s| !s.trim().is_empty())
@@ -454,12 +403,12 @@ async fn add_curseforge_mod_cmd(
         || !AppSettings::load().curseforge_api_key.trim().is_empty();
 
     if has_api_key {
-        match add_curseforge_mod(&dir, &mod_id, side).await {
+        match add_curseforge_mod(dir, mod_id, side).await {
             Ok(outcome) => return Ok(outcome),
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("disallows third-party downloads") {
-                    let _ = open_in_curseforge_app(&mod_id, None);
+                    let _ = open_in_curseforge_app(mod_id, None);
                     return Err(format!(
                         "{msg} — Opened CurseForge automatically for `{mod_id}`."
                     ));
@@ -470,9 +419,9 @@ async fn add_curseforge_mod_cmd(
     }
 
     // No CurseForge API key configured: use bundled `packwiz` sidecar automatically
-    let prev_lock = PackManifest::load(&dir)
+    let prev_lock = PackManifest::load(dir)
         .ok()
-        .and_then(|m| PackLock::load_or_empty(&dir, &m.mc_version, m.loader).ok());
+        .and_then(|m| PackLock::load_or_empty(dir, &m.mc_version, m.loader).ok());
     let prev_slugs: std::collections::HashSet<String> = prev_lock
         .map(|l| l.locked_mods.into_iter().map(|m| m.slug).collect())
         .unwrap_or_default();
@@ -482,8 +431,8 @@ async fn add_curseforge_mod_cmd(
         .sidecar("packwiz")
         .map_err(|e| format!("Bundled packwiz sidecar unavailable: {e}"))?;
     let output = sidecar
-        .current_dir(&dir)
-        .args(["curseforge", "add", "-y", &mod_id])
+        .current_dir(dir)
+        .args(["curseforge", "add", "-y", mod_id])
         .output()
         .await
         .map_err(|e| format!("Failed running packwiz curseforge add: {e}"))?;
@@ -498,7 +447,7 @@ async fn add_curseforge_mod_cmd(
             || combined_lower.contains("cannot be downloaded")
             || combined_lower.contains("distribution")
         {
-            let _ = open_in_curseforge_app(&mod_id, None);
+            let _ = open_in_curseforge_app(mod_id, None);
             return Err(format!(
                 "Third-party download unavailable on CurseForge — opened CurseForge automatically for `{mod_id}`."
             ));
@@ -511,9 +460,9 @@ async fn add_curseforge_mod_cmd(
     }
 
     // Reload packwiz index & check newly added mods
-    let manifest = PackManifest::load(&dir).map_err(|e| e.to_string())?;
+    let manifest = PackManifest::load(dir).map_err(|e| e.to_string())?;
     let lock =
-        PackLock::load_or_empty(&dir, &manifest.mc_version, manifest.loader).map_err(|e| e.to_string())?;
+        PackLock::load_or_empty(dir, &manifest.mc_version, manifest.loader).map_err(|e| e.to_string())?;
 
     let added: Vec<_> = lock
         .locked_mods
@@ -541,7 +490,7 @@ async fn add_curseforge_mod_cmd(
 
     if side != Side::Both {
         for m in &added {
-            let _ = set_mod_side(&dir, &m.slug, side);
+            let _ = set_mod_side(dir, &m.slug, side);
         }
     }
 
@@ -554,7 +503,7 @@ async fn add_curseforge_mod_cmd(
             .filter(|m| !m.url.trim().is_empty())
             .collect(),
     };
-    let _ = sync_mods_dir(&dir, &downloadable_lock).await;
+    let _ = sync_mods_dir(dir, &downloadable_lock).await;
 
     Ok(AddModOutcome {
         added,
@@ -744,20 +693,6 @@ async fn get_mod_versions_cmd(
 }
 
 #[tauri::command]
-async fn add_mod_pinned_cmd(
-    path: String,
-    mod_id: String,
-    side: Side,
-    version_pin: Option<String>,
-) -> Result<AddModOutcome, String> {
-    let dir = PathBuf::from(&path);
-    let _ = create_snapshot(&dir, &format!("pre_add_{mod_id}"));
-    add_modrinth_mod(&dir, &mod_id, side, version_pin.as_deref())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn import_modpack_cmd(
     archive_path: String,
     target_dir: String,
@@ -847,177 +782,88 @@ fn set_mod_meta_cmd(
 }
 
 #[tauri::command]
-async fn git_status_cmd(path: String) -> Result<GitStatusInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || git_status(&PathBuf::from(path)))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_init_cmd(path: String) -> Result<GitStatusInfo, String> {
-    git_init_modpack(&PathBuf::from(path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_commit_cmd(path: String, message: String) -> Result<String, String> {
-    git_commit_all(&PathBuf::from(path), &message).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_stage_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
-    git_stage_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_stage_all_cmd(path: String) -> Result<GitStatusInfo, String> {
-    git_stage_all(&PathBuf::from(path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_unstage_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
-    git_unstage_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_unstage_all_cmd(path: String) -> Result<GitStatusInfo, String> {
-    git_unstage_all(&PathBuf::from(path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_discard_file_cmd(path: String, rel_path: String) -> Result<GitStatusInfo, String> {
-    git_discard_file(&PathBuf::from(path), &rel_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_file_diff_cmd(path: String, rel_path: String, staged: bool) -> Result<GitFileDiff, String> {
-    git_file_diff(&PathBuf::from(path), &rel_path, staged).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_commit_staged_cmd(path: String, message: String, amend: bool) -> Result<String, String> {
-    git_commit_staged(&PathBuf::from(path), &message, amend).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_checkout_branch_cmd(
-    path: String,
-    branch_name: String,
-    create_new: bool,
-) -> Result<GitStatusInfo, String> {
-    git_checkout_branch(&PathBuf::from(path), &branch_name, create_new).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn git_pull_cmd(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        git_pull(&PathBuf::from(path)).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn git_push_cmd(path: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        git_push(&PathBuf::from(path)).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn git_stash_push_cmd(path: String, message: Option<String>) -> Result<String, String> {
-    git_stash_push(&PathBuf::from(path), message.as_deref()).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn git_stash_pop_cmd(path: String) -> Result<String, String> {
-    git_stash_pop(&PathBuf::from(path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn scan_studio_assets_cmd(path: String) -> Result<StudioAssetsSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        scan_studio_assets(&PathBuf::from(path)).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn run_auto_smoke_test_cmd(
-    app: AppHandle,
-    path: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<SmokeTestResult, String> {
-    emit_runtime_progress(&app, 15, "Provisioning JRE & headless server for smoke test...", true);
-    let res = run_auto_smoke_test(
-        &PathBuf::from(path),
-        java_bin.as_deref(),
-        timeout_secs.unwrap_or(180),
-    )
-    .await;
-    emit_runtime_progress(&app, 100, "", false);
-    res.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_auto_bisect_cmd(
-    app: AppHandle,
-    path: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<BisectResult, String> {
-    emit_runtime_progress(&app, 15, "Provisioning JRE & headless runner for auto-bisect...", true);
-    let res = run_auto_bisect(
-        &PathBuf::from(path),
-        java_bin.as_deref(),
-        timeout_secs.unwrap_or(180),
-    )
-    .await;
-    emit_runtime_progress(&app, 100, "", false);
-    res.map_err(|e| e.to_string())
+fn git_init_cmd(path: String) -> Result<String, String> {
+    init_modpack_git(&PathBuf::from(path)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn run_smoke_test_cmd(
-    path: String,
-    server_jar: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
+    app: AppHandle,
+    opts: SmokeTestOpts,
 ) -> Result<SmokeTestResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        run_server_smoke_test(
-            &PathBuf::from(path),
-            &PathBuf::from(server_jar),
-            java_bin.as_deref(),
-            timeout_secs.unwrap_or(120),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    if let Some(jar) = opts.server_jar.filter(|s| !s.trim().is_empty()) {
+        let path = opts.path;
+        let java_bin = opts.java_bin;
+        let timeout = opts.timeout_secs.unwrap_or(120);
+        return tauri::async_runtime::spawn_blocking(move || {
+            run_server_smoke_test(
+                &PathBuf::from(path),
+                &PathBuf::from(jar),
+                java_bin.as_deref(),
+                timeout,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    emit_runtime_progress(
+        &app,
+        15,
+        "Provisioning JRE & headless server for smoke test...",
+        true,
+    );
+    let res = run_auto_smoke_test(
+        &PathBuf::from(opts.path),
+        opts.java_bin.as_deref(),
+        opts.timeout_secs.unwrap_or(180),
+    )
+    .await;
+    emit_runtime_progress(&app, 100, "", false);
+    res.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn run_bisect_cmd(
-    path: String,
-    server_jar: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<BisectResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        bisect_mods(
-            &PathBuf::from(path),
-            &PathBuf::from(server_jar),
-            java_bin.as_deref(),
-            timeout_secs.unwrap_or(120),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn run_bisect_cmd(app: AppHandle, opts: BisectOpts) -> Result<BisectResult, String> {
+    if let Some(jar) = opts.server_jar.filter(|s| !s.trim().is_empty()) {
+        let path = opts.path;
+        let java_bin = opts.java_bin;
+        let timeout = opts.timeout_secs.unwrap_or(120);
+        return tauri::async_runtime::spawn_blocking(move || {
+            bisect_mods(
+                &PathBuf::from(path),
+                &PathBuf::from(jar),
+                java_bin.as_deref(),
+                timeout,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    emit_runtime_progress(
+        &app,
+        15,
+        "Provisioning JRE & headless runner for auto-bisect...",
+        true,
+    );
+    let timeout = opts.timeout_secs.unwrap_or(180);
+    let res = match opts.oracle {
+        Some(oracle) => {
+            run_auto_bisect_with_oracle(
+                &PathBuf::from(opts.path),
+                opts.java_bin.as_deref(),
+                timeout,
+                oracle,
+            )
+            .await
+        }
+        None => run_auto_bisect(&PathBuf::from(opts.path), opts.java_bin.as_deref(), timeout).await,
+    };
+    emit_runtime_progress(&app, 100, "", false);
+    res.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1035,26 +881,6 @@ async fn rollback_snapshot_cmd(path: String, snapshot_id: String) -> Result<Snap
 #[tauri::command]
 fn read_workspace_file_cmd(path: String, relative_path: String) -> Result<String, String> {
     read_workspace_file(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn write_workspace_file_cmd(
-    path: String,
-    relative_path: String,
-    content: String,
-) -> Result<(), String> {
-    write_workspace_file(&PathBuf::from(path), &relative_path, &content)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn create_workspace_dir_cmd(path: String, relative_path: String) -> Result<(), String> {
-    create_workspace_dir(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_workspace_path_cmd(path: String, relative_path: String) -> Result<(), String> {
-    delete_workspace_path(&PathBuf::from(path), &relative_path).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -1210,13 +1036,6 @@ fn open_file_in_app(
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-pub struct CommandOutput {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-}
-
 #[tauri::command]
 fn list_log_files_cmd(path: String) -> Result<Vec<LogFileInfo>, String> {
     list_log_files(&PathBuf::from(path)).map_err(|e| e.to_string())
@@ -1230,67 +1049,6 @@ fn read_log_file_cmd(
 ) -> Result<ParsedLog, String> {
     read_log_file(&PathBuf::from(path), &relative_path, max_lines.unwrap_or(1500))
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_workspace_command(path: String, command: String) -> Result<CommandOutput, String> {
-    let trimmed = command.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Command is empty".to_string());
-    }
-    let dir = PathBuf::from(&path);
-    if !dir.is_dir() {
-        return Err(format!("Workspace directory does not exist: {path}"));
-    }
-
-    // If command starts with `modpack`, prepend sibling `modpack.exe` path if present
-    let effective_cmd = resolve_modpack_cli_command(&trimmed);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &effective_cmd])
-            .current_dir(&dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
-
-        #[cfg(not(target_os = "windows"))]
-        let output = std::process::Command::new("sh")
-            .args(["-c", &effective_cmd])
-            .current_dir(&dir)
-            .output()
-            .map_err(|e| e.to_string())?;
-
-        Ok(CommandOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.status.code().unwrap_or(-1),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-fn resolve_modpack_cli_command(cmd: &str) -> String {
-    let is_modpack = cmd == "modpack" || cmd.starts_with("modpack ");
-    if !is_modpack {
-        return cmd.to_string();
-    }
-    let bin_name = if cfg!(target_os = "windows") {
-        "modpack.exe"
-    } else {
-        "modpack"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(sibling) = exe.parent().map(|d| d.join(bin_name)) {
-            if sibling.is_file() {
-                let rest = cmd.strip_prefix("modpack").unwrap_or("");
-                return format!("& \"{}\" {}", sibling.display(), rest.trim());
-            }
-        }
-    }
-    cmd.to_string()
 }
 
 #[tauri::command]
@@ -1398,31 +1156,6 @@ async fn forensics_parse_text_cmd(
 }
 
 #[tauri::command]
-async fn run_auto_bisect_oracle_cmd(
-    app: AppHandle,
-    path: String,
-    oracle: BisectOracle,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<BisectResult, String> {
-    emit_runtime_progress(
-        &app,
-        15,
-        "Provisioning JRE & headless runner for symptom bisect...",
-        true,
-    );
-    let res = run_auto_bisect_with_oracle(
-        &PathBuf::from(path),
-        java_bin.as_deref(),
-        timeout_secs.unwrap_or(180),
-        oracle,
-    )
-    .await;
-    emit_runtime_progress(&app, 100, "", false);
-    res.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn write_gear_balance_patch_cmd(
     path: String,
     item_id: String,
@@ -1453,15 +1186,13 @@ pub fn run() {
             get_app_info,
             bootstrap_environment,
             run_packwiz_sidecar_cmd,
-            list_detected_instances,
             scan_launcher_locations,
             reveal_in_explorer,
             sync_workspace_cmd,
             open_workspace,
             init_workspace,
             adopt_workspace_cmd,
-            search_mods,
-            add_mod_to_workspace,
+            add_mod_cmd,
             remove_mod_from_workspace,
             toggle_mod_in_workspace,
             set_mod_pin_cmd,
@@ -1470,15 +1201,8 @@ pub fn run() {
             update_mods_cmd,
             export_mrpack_cmd,
             export_curseforge_zip_cmd,
-            export_multimc_zip_cmd,
-            load_instance_settings_cmd,
-            save_instance_settings_cmd,
-            clone_instance_cmd,
-            list_instance_worlds_cmd,
-            backup_world_zip_cmd,
             list_instance_assets_cmd,
             toggle_instance_asset_cmd,
-            add_curseforge_mod_cmd,
             open_curseforge_mod_cmd,
             detect_java_cmd,
             download_java_runtime_cmd,
@@ -1495,7 +1219,6 @@ pub fn run() {
             search_content_cmd,
             install_asset_cmd,
             get_mod_versions_cmd,
-            add_mod_pinned_cmd,
             import_modpack_cmd,
             check_migration_cmd,
             execute_migration_cmd,
@@ -1503,31 +1226,13 @@ pub fn run() {
             generate_modlist_cmd,
             generate_changelog_cmd,
             set_mod_meta_cmd,
-            git_status_cmd,
             git_init_cmd,
-            git_commit_cmd,
-            git_stage_file_cmd,
-            git_stage_all_cmd,
-            git_unstage_file_cmd,
-            git_unstage_all_cmd,
-            git_discard_file_cmd,
-            git_file_diff_cmd,
-            git_commit_staged_cmd,
-            git_checkout_branch_cmd,
-            git_pull_cmd,
-            git_push_cmd,
-            git_stash_push_cmd,
-            git_stash_pop_cmd,
-            scan_studio_assets_cmd,
             scan_balance_audit_cmd,
             run_auto_headless_gear_dump_cmd,
             run_headless_gear_dump_cmd,
             write_kubejs_gear_dumper_cmd,
             write_damage_type_unification_cmd,
             write_gear_balance_patch_cmd,
-            run_auto_smoke_test_cmd,
-            run_auto_bisect_cmd,
-            run_auto_bisect_oracle_cmd,
             run_diagnostic_suites_cmd,
             forensics_parse_log_cmd,
             forensics_parse_text_cmd,
@@ -1536,9 +1241,6 @@ pub fn run() {
             create_snapshot_cmd,
             rollback_snapshot_cmd,
             read_workspace_file_cmd,
-            write_workspace_file_cmd,
-            create_workspace_dir_cmd,
-            delete_workspace_path_cmd,
             list_config_files_cmd,
             parse_config_file_cmd,
             save_config_entries_cmd,
@@ -1546,7 +1248,6 @@ pub fn run() {
             open_file_in_app,
             list_log_files_cmd,
             read_log_file_cmd,
-            run_workspace_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

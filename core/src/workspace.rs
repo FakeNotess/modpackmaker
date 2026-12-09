@@ -469,6 +469,80 @@ pub fn delete_workspace_path(workspace_dir: &Path, relative_path: &str) -> Resul
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceAssetInfo {
+    pub filename: String,
+    pub enabled: bool,
+    pub size_bytes: u64,
+}
+
+/// List resourcepacks or shaderpacks with enabled/disabled status.
+pub fn list_instance_assets(workspace_dir: &Path, folder: &str) -> Result<Vec<InstanceAssetInfo>> {
+    if !matches!(folder, "resourcepacks" | "shaderpacks") {
+        return Err(CoreError::Other(format!(
+            "Unsupported asset folder: {folder}"
+        )));
+    }
+    let dir = workspace_dir.join(folder);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let raw_name = entry.file_name().to_string_lossy().to_string();
+        if raw_name.ends_with(".pw.toml") || raw_name.ends_with(".txt") {
+            continue;
+        }
+        let (enabled, filename) = if let Some(base) = raw_name.strip_suffix(".disabled") {
+            (false, base.to_string())
+        } else {
+            (true, raw_name)
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        items.push(InstanceAssetInfo {
+            filename,
+            enabled,
+            size_bytes,
+        });
+    }
+    items.sort_by_key(|a| a.filename.to_lowercase());
+    Ok(items)
+}
+
+/// Toggle a resourcepack or shaderpack between enabled and `.disabled`.
+pub fn toggle_instance_asset(
+    workspace_dir: &Path,
+    folder: &str,
+    filename: &str,
+    enabled: bool,
+) -> Result<bool> {
+    if !matches!(folder, "resourcepacks" | "shaderpacks") {
+        return Err(CoreError::Other(format!(
+            "Unsupported asset folder: {folder}"
+        )));
+    }
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+        return Err(CoreError::Other("Invalid asset filename.".to_string()));
+    }
+    let dir = workspace_dir.join(folder);
+    let active = dir.join(filename);
+    let disabled = dir.join(format!("{filename}.disabled"));
+    if enabled && disabled.is_file() && !active.exists() {
+        std::fs::rename(disabled, active)?;
+        return Ok(true);
+    }
+    if !enabled && active.is_file() && !disabled.exists() {
+        std::fs::rename(active, disabled)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn safe_join(workspace_dir: &Path, relative_path: &str) -> Result<PathBuf> {
     let rel = Path::new(relative_path);
     if rel.is_absolute()
@@ -514,5 +588,21 @@ mod tests {
         let (mc, loader) = infer_instance_metadata(&inst, &mc_dir);
         assert_eq!(mc.as_deref(), Some("1.20.1"));
         assert_eq!(loader.as_deref(), Some("neoforge"));
+    }
+
+    #[test]
+    fn lists_and_toggles_resourcepacks_and_shaderpacks() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("resourcepacks")).unwrap();
+        std::fs::write(dir.path().join("resourcepacks/Faithful.zip"), b"zip").unwrap();
+
+        assert!(toggle_instance_asset(dir.path(), "resourcepacks", "Faithful.zip", false).unwrap());
+        let assets = list_instance_assets(dir.path(), "resourcepacks").unwrap();
+        assert_eq!(assets.len(), 1);
+        assert!(!assets[0].enabled);
+
+        assert!(toggle_instance_asset(dir.path(), "resourcepacks", "Faithful.zip", true).unwrap());
+        let assets = list_instance_assets(dir.path(), "resourcepacks").unwrap();
+        assert!(assets[0].enabled);
     }
 }
