@@ -1,12 +1,14 @@
 use crate::cache_db::CacheIndex;
 use crate::error::{CoreError, Result};
-use crate::manifest::{sha256_hex, PackManifest};
+use crate::manifest::{sha256_hex, PackLock, PackManifest};
 use crate::model::ModLoader;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 /// Centralized Minecraft 1.20 vs. 1.21+ data directory & tag namespace resolver.
@@ -96,14 +98,214 @@ pub struct WorkspaceJarIndex {
     pub scanned_jars: usize,
     pub cache_hits: usize,
     pub override_entries: usize,
+    pub vanilla_indexed: bool,
     pub entries: Vec<IndexedDataEntry>,
 }
 
-/// Build or load the unified SHA-256-cached JAR index for `workspace_dir`,
-/// merging live workspace overrides (`kubejs/data`, `datapacks`, `config/paxi`, `config/openloader`).
+/// Locate a cached or launcher-installed vanilla Minecraft client JAR (`{mc_version}.jar`) on disk.
+pub fn find_local_vanilla_jar(mc_version: &str) -> Option<PathBuf> {
+    let mc = mc_version.trim();
+    if mc.is_empty() || mc.contains("..") || mc.contains('/') || mc.contains('\\') {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+
+    if let Some(cache) = dirs::cache_dir() {
+        candidates.push(
+            cache
+                .join("modpack-studio")
+                .join("vanilla")
+                .join(mc)
+                .join("client.jar"),
+        );
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join("curseforge")
+                .join("minecraft")
+                .join("Install")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+        candidates.push(
+            home.join(".minecraft")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+    }
+
+    for base in [dirs::config_dir(), dirs::data_dir(), dirs::data_local_dir()]
+        .into_iter()
+        .flatten()
+    {
+        candidates.push(
+            base.join(".minecraft")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+        candidates.push(
+            base.join("minecraft")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+        candidates.push(
+            base.join("ModrinthApp")
+                .join("meta")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+        candidates.push(
+            base.join("ModrinthApp")
+                .join("meta")
+                .join("libraries")
+                .join("net")
+                .join("minecraft")
+                .join("client")
+                .join(mc)
+                .join(format!("client-{mc}-official.jar")),
+        );
+        candidates.push(
+            base.join("PrismLauncher")
+                .join("libraries")
+                .join("com")
+                .join("mojang")
+                .join("minecraft")
+                .join(mc)
+                .join(format!("minecraft-{mc}-client.jar")),
+        );
+        candidates.push(
+            base.join("CurseForge")
+                .join("minecraft")
+                .join("Install")
+                .join("versions")
+                .join(mc)
+                .join(format!("{mc}.jar")),
+        );
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[derive(Deserialize)]
+struct MojangVersionManifest {
+    versions: Vec<MojangVersionRef>,
+}
+
+#[derive(Deserialize)]
+struct MojangVersionRef {
+    id: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct MojangVersionDetail {
+    downloads: Option<MojangDownloads>,
+}
+
+#[derive(Deserialize)]
+struct MojangDownloads {
+    client: Option<MojangArtifact>,
+}
+
+#[derive(Deserialize)]
+struct MojangArtifact {
+    sha1: String,
+    url: String,
+}
+
+/// Ensure the base Minecraft `client.jar` for `mc_version` is available locally:
+/// returns an existing launcher JAR immediately if installed, or downloads Mojang's official
+/// `client.jar` into `<cache_dir>/modpack-studio/vanilla/<mc_version>/client.jar` with SHA-1 verification.
+pub async fn ensure_vanilla_jar_cached(mc_version: &str) -> Option<PathBuf> {
+    let mc = mc_version.trim();
+    if mc.is_empty() || mc.contains("..") || mc.contains('/') || mc.contains('\\') {
+        return None;
+    }
+    if let Some(existing) = find_local_vanilla_jar(mc) {
+        return Some(existing);
+    }
+
+    let dest = dirs::cache_dir()?
+        .join("modpack-studio")
+        .join("vanilla")
+        .join(mc)
+        .join("client.jar");
+
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("modpack-studio/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+
+    let manifest: MojangVersionManifest = client
+        .get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+
+    let ver_ref = manifest.versions.into_iter().find(|v| v.id == mc)?;
+    let detail: MojangVersionDetail = client
+        .get(&ver_ref.url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+
+    let artifact = detail.downloads?.client?;
+    let bytes = client
+        .get(&artifact.url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes);
+    let actual_sha1 = format!("{:x}", hasher.finalize());
+    if !actual_sha1.eq_ignore_ascii_case(&artifact.sha1) {
+        return None;
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    fs::write(&dest, &bytes).ok()?;
+    Some(dest)
+}
+
+/// Build or load the unified SHA-256-cached JAR index for `workspace_dir` (mods + live overrides only).
 pub fn index_workspace_data(
     workspace_dir: &Path,
     cache_override: Option<&CacheIndex>,
+) -> Result<WorkspaceJarIndex> {
+    index_workspace_data_with_vanilla(workspace_dir, cache_override, None)
+}
+
+/// Build or load the unified SHA-256-cached JAR index for `workspace_dir`,
+/// optionally including a base Minecraft JAR (`vanilla_jar_path`) plus cached lockfile JARs and live overrides.
+pub fn index_workspace_data_with_vanilla(
+    workspace_dir: &Path,
+    cache_override: Option<&CacheIndex>,
+    vanilla_jar_path: Option<&Path>,
 ) -> Result<WorkspaceJarIndex> {
     let manifest = PackManifest::load(workspace_dir).ok();
     let mc_version = manifest
@@ -123,11 +325,25 @@ pub fn index_workspace_data(
     };
     let cache = cache_override.or(owned_cache.as_ref());
 
-    let mut entries = Vec::new();
-    let mut scanned_jars = 0usize;
-    let mut cache_hits = 0usize;
+    let mut state = JarScanContext {
+        layout: &layout,
+        cache,
+        scanned_jars: 0,
+        cache_hits: 0,
+        entries: Vec::new(),
+    };
+    let mut vanilla_indexed = false;
+
+    // 0. Index base Minecraft JAR first (`data/minecraft/*`, `assets/minecraft/*`) if provided
+    if let Some(vpath) = vanilla_jar_path.filter(|p| p.is_file()) {
+        let source_label = format!("minecraft-{mc_version}.jar");
+        if index_single_jar_cached(vpath, &source_label, Some("minecraft"), &mut state) {
+            vanilla_indexed = true;
+        }
+    }
 
     // 1. Scan enabled `mods/*.jar` using SHA-256 SQLite cache
+    let mut seen_filenames = HashSet::new();
     let mods_dir = workspace_dir.join("mods");
     if let Ok(read_dir) = fs::read_dir(&mods_dir) {
         let mut jar_paths: Vec<_> = read_dir
@@ -147,62 +363,43 @@ pub fn index_workspace_data(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let Ok(bytes) = fs::read(&jar_path) else {
-                continue;
-            };
-            let sha = sha256_hex(&bytes);
-            scanned_jars += 1;
+            seen_filenames.insert(jar_name.clone());
+            index_single_jar_cached(&jar_path, &jar_name, None, &mut state);
+        }
+    }
 
-            if let Some(idx) = cache {
-                if idx.is_jar_indexed(&sha) {
-                    cache_hits += 1;
-                    let mod_id = idx
-                        .get_jar_mod_id(&sha)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| jar_name.trim_end_matches(".jar").to_string());
-                    if let Ok(rows) = idx.load_jar_entries(&sha, None) {
-                        for (category, resource_id, rel_path, summary_json) in rows {
-                            let summary =
-                                serde_json::from_str(&summary_json).unwrap_or(Value::Null);
-                            entries.push(IndexedDataEntry {
-                                source: jar_name.clone(),
-                                mod_id: mod_id.clone(),
-                                category,
-                                resource_id,
-                                rel_path,
-                                summary,
-                                is_override: false,
-                            });
-                        }
-                    }
+    // 1b. Also index tracked `.pw.toml` mods present in the global JAR cache even before `Sync` copies them to `mods/`
+    if let Some(cache_root) = dirs::cache_dir().map(|d| d.join("modpack-studio").join("jars")) {
+        if let Ok(lock) = PackLock::load_or_empty(workspace_dir, mc_version, loader) {
+            for lm in lock.locked_mods {
+                if seen_filenames.contains(&lm.filename) {
                     continue;
                 }
-            }
-
-            let (mod_id, is_mcreator, raw_rows) = scan_single_jar(&jar_path, &jar_name);
-            if let Some(idx) = cache {
-                let _ = idx.save_jar_index(
-                    &sha,
-                    if layout.is_1_21_plus { "1.21+" } else { "1.20" },
-                    is_mcreator,
-                    &mod_id,
-                    &raw_rows,
-                );
-            }
-            for (category, resource_id, rel_path, summary_json) in raw_rows {
-                let summary = serde_json::from_str(&summary_json).unwrap_or(Value::Null);
-                entries.push(IndexedDataEntry {
-                    source: jar_name.clone(),
-                    mod_id: mod_id.clone(),
-                    category,
-                    resource_id,
-                    rel_path,
-                    summary,
-                    is_override: false,
-                });
+                let Some(sha) = lm
+                    .sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let cached_jar = cache_root.join(format!("{sha}.jar"));
+                if cached_jar.is_file() {
+                    seen_filenames.insert(lm.filename.clone());
+                    index_single_jar_cached(
+                        &cached_jar,
+                        &lm.filename,
+                        Some(&lm.slug),
+                        &mut state,
+                    );
+                }
             }
         }
     }
+
+    let mut entries = state.entries;
+    let scanned_jars = state.scanned_jars;
+    let cache_hits = state.cache_hits;
 
     // 2. Scan live workspace overrides on demand
     let mut override_entries = 0usize;
@@ -246,12 +443,122 @@ pub fn index_workspace_data(
         scanned_jars,
         cache_hits,
         override_entries,
+        vanilla_indexed,
         entries,
     })
 }
 
-/// Read the raw text/JSON of an entry inside `mods/<jar_name>` (or workspace override path)
-/// for the Raw Datapack Explorer preview and override scaffolding.
+struct JarScanContext<'a> {
+    layout: &'a McDataLayout,
+    cache: Option<&'a CacheIndex>,
+    scanned_jars: usize,
+    cache_hits: usize,
+    entries: Vec<IndexedDataEntry>,
+}
+
+fn index_single_jar_cached(
+    jar_path: &Path,
+    source_name: &str,
+    fallback_mod_id: Option<&str>,
+    ctx: &mut JarScanContext<'_>,
+) -> bool {
+    let Ok(bytes) = fs::read(jar_path) else {
+        return false;
+    };
+    let sha = sha256_hex(&bytes);
+    ctx.scanned_jars += 1;
+
+    if let Some(idx) = ctx.cache {
+        if idx.is_jar_indexed(&sha) {
+            ctx.cache_hits += 1;
+            let mod_id = idx
+                .get_jar_mod_id(&sha)
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_mod_id.map(ToString::to_string))
+                .unwrap_or_else(|| source_name.trim_end_matches(".jar").to_string());
+            if let Ok(rows) = idx.load_jar_entries(&sha, None) {
+                for (category, resource_id, rel_path, summary_json) in rows {
+                    let summary = serde_json::from_str(&summary_json).unwrap_or(Value::Null);
+                    ctx.entries.push(IndexedDataEntry {
+                        source: source_name.to_string(),
+                        mod_id: mod_id.clone(),
+                        category,
+                        resource_id,
+                        rel_path,
+                        summary,
+                        is_override: false,
+                    });
+                }
+            }
+            return true;
+        }
+    }
+
+    let (mod_id, is_mcreator, raw_rows) =
+        scan_single_jar(jar_path, source_name, fallback_mod_id);
+    if let Some(idx) = ctx.cache {
+        let _ = idx.save_jar_index(
+            &sha,
+            if ctx.layout.is_1_21_plus { "1.21+" } else { "1.20" },
+            is_mcreator,
+            &mod_id,
+            &raw_rows,
+        );
+    }
+    for (category, resource_id, rel_path, summary_json) in raw_rows {
+        let summary = serde_json::from_str(&summary_json).unwrap_or(Value::Null);
+        ctx.entries.push(IndexedDataEntry {
+            source: source_name.to_string(),
+            mod_id: mod_id.clone(),
+            category,
+            resource_id,
+            rel_path,
+            summary,
+            is_override: false,
+        });
+    }
+    true
+}
+
+fn resolve_source_jar_path(workspace_dir: &Path, source: &str) -> Option<PathBuf> {
+    let direct = workspace_dir.join("mods").join(source);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(mc_ver) = source
+        .strip_prefix("minecraft-")
+        .and_then(|s| s.strip_suffix(".jar"))
+    {
+        if let Some(vpath) = find_local_vanilla_jar(mc_ver) {
+            return Some(vpath);
+        }
+    }
+    if let Some(cache_root) = dirs::cache_dir().map(|d| d.join("modpack-studio").join("jars")) {
+        if let Ok(manifest) = PackManifest::load(workspace_dir) {
+            if let Ok(lock) =
+                PackLock::load_or_empty(workspace_dir, &manifest.mc_version, manifest.loader)
+            {
+                if let Some(lm) = lock.locked_mods.into_iter().find(|m| m.filename == source) {
+                    if let Some(sha) = lm
+                        .sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let cached = cache_root.join(format!("{sha}.jar"));
+                        if cached.is_file() {
+                            return Some(cached);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read the raw text/JSON of an entry inside `mods/<jar_name>`, base `minecraft-<ver>.jar`,
+/// or workspace override path for the Raw Datapack Explorer preview and override scaffolding.
 pub fn read_indexed_entry_raw(
     workspace_dir: &Path,
     source: &str,
@@ -267,12 +574,20 @@ pub fn read_indexed_entry_raw(
             base.join(rel_path)
         } else {
             let stripped = rel_path.strip_prefix("data/").unwrap_or(rel_path);
-            base.join(stripped)
+            if base.join(stripped).is_file() {
+                base.join(stripped)
+            } else {
+                base.join("data").join(stripped)
+            }
         };
         return Ok(fs::read_to_string(candidate)?);
     }
 
-    let jar_path = workspace_dir.join("mods").join(source);
+    let jar_path = resolve_source_jar_path(workspace_dir, source).ok_or_else(|| {
+        CoreError::Other(format!(
+            "Source archive `{source}` could not be located in mods/ or local Minecraft cache."
+        ))
+    })?;
     let file = fs::File::open(&jar_path)?;
     let mut zip = ZipArchive::new(file)
         .map_err(|e| CoreError::Other(format!("Could not open JAR {source}: {e}")))?;
@@ -309,8 +624,14 @@ pub fn jar_contains_worldgen_or_dimension(jar_path: &Path) -> bool {
 
 type JarDataRow = (String, String, String, String);
 
-fn scan_single_jar(jar_path: &Path, jar_name: &str) -> (String, bool, Vec<JarDataRow>) {
-    let mut mod_id = jar_name.trim_end_matches(".jar").to_string();
+fn scan_single_jar(
+    jar_path: &Path,
+    jar_name: &str,
+    fallback_mod_id: Option<&str>,
+) -> (String, bool, Vec<JarDataRow>) {
+    let mut mod_id = fallback_mod_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| jar_name.trim_end_matches(".jar").to_string());
     let mut is_mcreator = false;
     let mut rows = Vec::new();
 
@@ -447,11 +768,16 @@ pub fn classify_archive_json_path(path: &str) -> Option<(&'static str, String)> 
             ("tags/block/", "tag_block"),
             ("tags/blocks/", "tag_block"),
             ("tags/damage_type/", "tag_damage_type"),
+            ("tags/entity_type/", "tag_entity_type"),
+            ("tags/worldgen/biome/", "tag_biome"),
             ("worldgen/structure_set/", "structure_set"),
             ("worldgen/placed_feature/", "placed_feature"),
+            ("worldgen/configured_feature/", "configured_feature"),
+            ("worldgen/biome/", "biome"),
             ("loot_table/", "loot_table"),
             ("loot_tables/", "loot_table"),
             ("damage_type/", "damage_type"),
+            ("enchantment/", "enchantment"),
         ];
         for (prefix, cat) in mappings {
             if let Some(id_part) = trimmed.strip_prefix(prefix) {
@@ -462,6 +788,7 @@ pub fn classify_archive_json_path(path: &str) -> Option<(&'static str, String)> 
         let (ns, sub) = rest.split_once('/')?;
         if let Some(id_part) = sub
             .strip_prefix("models/item/")
+            .or_else(|| sub.strip_prefix("items/"))
             .and_then(|s| s.strip_suffix(".json"))
         {
             return Some(("item_model", format!("{ns}:{id_part}")));
@@ -500,7 +827,7 @@ fn summarize_json_entry(category: &str, raw: &str) -> Value {
                 "ingredients": ingredients
             })
         }
-        "tag_item" | "tag_block" | "tag_damage_type" => {
+        "tag_item" | "tag_block" | "tag_damage_type" | "tag_entity_type" | "tag_biome" => {
             let values: Vec<String> = val
                 .get("values")
                 .and_then(|v| v.as_array())
@@ -531,7 +858,11 @@ fn summarize_json_entry(category: &str, raw: &str) -> Value {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|s| s.get("structure").and_then(|x| x.as_str()).map(ToString::to_string))
+                        .filter_map(|s| {
+                            s.get("structure")
+                                .and_then(|x| x.as_str())
+                                .map(ToString::to_string)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -559,7 +890,8 @@ fn summarize_json_entry(category: &str, raw: &str) -> Value {
                     if let Some(entries) = pool.get("entries").and_then(|v| v.as_array()) {
                         for entry in entries {
                             if let Some(item_name) = entry.get("name").and_then(|v| v.as_str()) {
-                                let weight = entry.get("weight").and_then(|v| v.as_i64()).unwrap_or(1);
+                                let weight =
+                                    entry.get("weight").and_then(|v| v.as_i64()).unwrap_or(1);
                                 drops.push(json!({
                                     "pool": pool_idx,
                                     "item": item_name,
@@ -661,5 +993,43 @@ mod tests {
         assert_eq!(second.scanned_jars, 1);
         assert_eq!(second.cache_hits, 1);
         assert_eq!(second.entries.len(), 3);
+    }
+
+    #[test]
+    fn indexes_base_minecraft_jar_alongside_mods() {
+        let dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+        init_pack(dir.path(), "VanillaIdxPack", "1.21.1", ModLoader::NeoForge).unwrap();
+
+        let vanilla_jar = dir.path().join("mock_vanilla_1.21.1.jar");
+        {
+            let f = fs::File::create(&vanilla_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("data/minecraft/recipe/iron_sword.json", opts)
+                .unwrap();
+            z.write_all(
+                br##"{"type":"minecraft:crafting_shaped","pattern":["X","X","#"],"key":{"X":{"item":"minecraft:iron_ingot"},"#":{"item":"minecraft:stick"}},"result":{"id":"minecraft:iron_sword"}}"##,
+            )
+            .unwrap();
+            z.start_file("data/minecraft/tags/item/swords.json", opts)
+                .unwrap();
+            z.write_all(br#"{"values":["minecraft:iron_sword","minecraft:diamond_sword"]}"#)
+                .unwrap();
+            z.finish().unwrap();
+        }
+
+        let cache = CacheIndex::open_in(cache_dir.path()).unwrap();
+        let indexed =
+            index_workspace_data_with_vanilla(dir.path(), Some(&cache), Some(&vanilla_jar))
+                .unwrap();
+        assert!(indexed.vanilla_indexed);
+        assert_eq!(indexed.scanned_jars, 1);
+        assert_eq!(indexed.entries.len(), 2);
+        assert!(indexed.entries.iter().all(|e| e.mod_id == "minecraft"));
+        assert!(indexed
+            .entries
+            .iter()
+            .all(|e| e.source == "minecraft-1.21.1.jar"));
     }
 }

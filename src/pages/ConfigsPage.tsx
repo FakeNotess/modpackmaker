@@ -161,7 +161,7 @@ export function ConfigsPage({
         onNotify={onNotify}
       />
 
-      <div className="flex-1 min-h-0 flex">
+      <div className="flex-1 min-h-0 flex w-full overflow-hidden">
         <ConfigEditor
           key={`${workspacePath}:${refreshTick}`}
           workspacePath={workspacePath}

@@ -824,15 +824,16 @@ export function SettingsModal({
                       {item.role}
                     </p>
                   </div>
-                  <a
-                    href={item.url}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void invoke("open_external_url_cmd", { url: item.url });
+                    }}
                     className="shrink-0 text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-1 pt-0.5"
                   >
                     <span>Site</span>
                     <ExternalLink className="w-3 h-3" />
-                  </a>
+                  </button>
                 </div>
               ))}
             </div>

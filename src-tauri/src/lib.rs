@@ -19,8 +19,8 @@ use modpack_core::export::{
     generate_modlist_markdown, lint_publish_compliance, ExportOutcome, PublishComplianceReport,
 };
 use modpack_core::external_apps::{
-    detect_external_apps, open_in_editor, open_in_git_or_terminal, open_in_launcher,
-    DetectedExternalApps,
+    detect_external_apps, open_external_url, open_in_editor, open_in_git_or_terminal,
+    open_in_launcher, DetectedExternalApps,
 };
 use modpack_core::forensics::{
     analyze_log_text_tier1, analyze_log_tier1, Tier1ForensicsReport,
@@ -31,7 +31,7 @@ use modpack_core::ftb_quests_i18n::{
 };
 use modpack_core::git_init::{init_modpack_git, is_git_repo};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
-use modpack_core::jar_index::read_indexed_entry_raw;
+use modpack_core::jar_index::{ensure_vanilla_jar_cached, read_indexed_entry_raw};
 use modpack_core::java::{
     detect_java_installations, download_java_runtime_with_progress, run_auto_smoke_test,
     run_server_smoke_test, JavaInstallation, SmokeTestResult,
@@ -61,7 +61,7 @@ use modpack_core::sync::{
     toggle_mod, update_all_mods, AddModOutcome, ModUpdateItem,
 };
 use modpack_core::tweaker::{
-    scan_tweaker_workbench, tweak_ban_item, tweak_copy_raw_as_override,
+    scan_tweaker_workbench_with_base, tweak_ban_item, tweak_copy_raw_as_override,
     tweak_disable_placed_feature, tweak_modify_loot_table, tweak_override_structure_set,
     tweak_override_tag, tweak_patch_rpg_gear, tweak_remove_recipe, tweak_replace_recipe_input,
     tweak_unify_damage_types, tweak_unify_material, RpgGearPatchOpts, StructureSetOverrideOpts,
@@ -102,12 +102,6 @@ fn emit_runtime_progress(app: &AppHandle, percent: u8, message: impl Into<String
     );
 }
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Debug, Serialize)]
 pub struct WorkspaceSnapshot {
     pub path: String,
@@ -128,6 +122,8 @@ pub struct AddModOpts {
     pub platform: Option<String>,
     #[serde(default)]
     pub version_pin: Option<String>,
+    #[serde(default)]
+    pub mod_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -264,7 +260,14 @@ async fn add_mod_cmd(app: AppHandle, opts: AddModOpts) -> Result<AddModOutcome, 
         .as_deref()
         .is_some_and(|p| p.eq_ignore_ascii_case("curseforge"))
     {
-        return install_curseforge_mod_internal(&app, &dir, &opts.mod_id, opts.side).await;
+        return install_curseforge_mod_internal(
+            &app,
+            &dir,
+            &opts.mod_id,
+            opts.mod_name.as_deref(),
+            opts.side,
+        )
+        .await;
     }
 
     if let Some(pin) = opts.version_pin.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -276,11 +279,17 @@ async fn add_mod_cmd(app: AppHandle, opts: AddModOpts) -> Result<AddModOutcome, 
     // Primary: Modrinth. Cross-platform fallback: CurseForge -> mods/ if unavailable on Modrinth.
     match add_modrinth_mod(&dir, &opts.mod_id, opts.side, None).await {
         Ok(outcome) => Ok(outcome),
-        Err(mr_err) => install_curseforge_mod_internal(&app, &dir, &opts.mod_id, opts.side)
-            .await
-            .map_err(|cf_err| {
-                format!("Not available on Modrinth ({mr_err}); CurseForge fallback: {cf_err}")
-            }),
+        Err(mr_err) => install_curseforge_mod_internal(
+            &app,
+            &dir,
+            &opts.mod_id,
+            opts.mod_name.as_deref(),
+            opts.side,
+        )
+        .await
+        .map_err(|cf_err| {
+            format!("Not available on Modrinth ({mr_err}); CurseForge fallback: {cf_err}")
+        }),
     }
 }
 
@@ -379,10 +388,9 @@ fn open_in_curseforge_app(project_id_or_slug: &str, file_id: Option<&str>) -> Re
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &uri]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &uri])
+            .spawn()
             .map_err(|e| format!("Failed to launch CurseForge ({uri}): {e}"))?;
     }
     #[cfg(target_os = "macos")]
@@ -411,10 +419,16 @@ fn open_curseforge_mod_cmd(
     open_in_curseforge_app(&project_id_or_slug, file_id.as_deref())
 }
 
+#[tauri::command]
+fn open_external_url_cmd(url: String) -> Result<(), String> {
+    open_external_url(&url).map_err(|e| e.to_string())
+}
+
 async fn install_curseforge_mod_internal(
     app: &AppHandle,
     dir: &std::path::Path,
     mod_id: &str,
+    mod_name: Option<&str>,
     side: Side,
 ) -> Result<AddModOutcome, String> {
     let has_api_key = std::env::var("CURSEFORGE_API_KEY")
@@ -447,16 +461,60 @@ async fn install_curseforge_mod_internal(
         .map(|l| l.locked_mods.into_iter().map(|m| m.slug).collect())
         .unwrap_or_default();
 
+    let trimmed_id = mod_id.trim();
+    let is_numeric_id = !trimmed_id.is_empty() && trimmed_id.chars().all(|c| c.is_ascii_digit());
+    let primary_args: Vec<String> = if is_numeric_id {
+        vec![
+            "curseforge".to_string(),
+            "add".to_string(),
+            "-y".to_string(),
+            "--addon-id".to_string(),
+            trimmed_id.to_string(),
+        ]
+    } else {
+        vec![
+            "curseforge".to_string(),
+            "add".to_string(),
+            "-y".to_string(),
+            "--category".to_string(),
+            "mc-mods".to_string(),
+            trimmed_id.to_string(),
+        ]
+    };
+
     let sidecar = app
         .shell()
         .sidecar("packwiz")
         .map_err(|e| format!("Bundled packwiz sidecar unavailable: {e}"))?;
-    let output = sidecar
+    let mut output = sidecar
         .current_dir(dir)
-        .args(["curseforge", "add", "-y", mod_id])
+        .args(&primary_args)
         .output()
         .await
         .map_err(|e| format!("Failed running packwiz curseforge add: {e}"))?;
+
+    if !output.status.success() {
+        let first_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .to_ascii_lowercase();
+        if first_text.contains("no projects found") {
+            if let Some(name) = mod_name.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(retry_sidecar) = app.shell().sidecar("packwiz") {
+                    if let Ok(retry_out) = retry_sidecar
+                        .current_dir(dir)
+                        .args(["curseforge", "add", "-y", &format!("{name} ")])
+                        .output()
+                        .await
+                    {
+                        output = retry_out;
+                    }
+                }
+            }
+        }
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1151,8 +1209,13 @@ pub enum TweakerAction {
 
 #[tauri::command]
 async fn tweaker_scan_cmd(path: String) -> Result<TweakerReport, String> {
+    let dir = PathBuf::from(&path);
+    let mc_version = PackManifest::load(&dir)
+        .map(|m| m.mc_version)
+        .unwrap_or_else(|_| "1.21.1".to_string());
+    let _ = ensure_vanilla_jar_cached(&mc_version).await;
     tauri::async_runtime::spawn_blocking(move || {
-        scan_tweaker_workbench(&PathBuf::from(path)).map_err(|e| e.to_string())
+        scan_tweaker_workbench_with_base(&dir).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1408,6 +1471,7 @@ pub fn run() {
             list_instance_assets_cmd,
             toggle_instance_asset_cmd,
             open_curseforge_mod_cmd,
+            open_external_url_cmd,
             detect_java_cmd,
             download_java_runtime_cmd,
             prune_orphans_cmd,

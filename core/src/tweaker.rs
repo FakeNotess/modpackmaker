@@ -1,6 +1,7 @@
 use crate::error::{CoreError, Result};
 use crate::jar_index::{
-    index_workspace_data, read_indexed_entry_raw, McDataLayout, WorkspaceJarIndex,
+    find_local_vanilla_jar, index_workspace_data, index_workspace_data_with_vanilla,
+    read_indexed_entry_raw, McDataLayout, WorkspaceJarIndex,
 };
 use crate::manifest::PackManifest;
 use crate::model::ModLoader;
@@ -16,6 +17,17 @@ use std::path::Path;
 // ============================================================================
 // Shared Report Data Structures (6 Lenses)
 // ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeSummary {
+    pub id: String,
+    pub recipe_type: String,
+    pub result: String,
+    pub source: String,
+    pub mod_id: String,
+    pub rel_path: String,
+    pub is_override: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecipeCollision {
@@ -36,6 +48,7 @@ pub struct MaterialUnifyGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecipeLensData {
     pub total_recipes: usize,
+    pub items: Vec<RecipeSummary>,
     pub collisions: Vec<RecipeCollision>,
     pub unification_groups: Vec<MaterialUnifyGroup>,
 }
@@ -46,6 +59,7 @@ pub struct TagSummary {
     pub tag_id: String,
     pub values: Vec<String>,
     pub sources: Vec<String>,
+    pub has_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,8 +79,10 @@ pub struct StructureSetInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacedFeatureInfo {
     pub id: String,
+    pub mod_id: String,
     pub source: String,
     pub rel_path: String,
+    pub is_override: bool,
     pub feature: String,
     pub placement_count: usize,
     pub is_ore_like: bool,
@@ -90,8 +106,11 @@ pub struct LootDropEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LootTableSummary {
     pub id: String,
+    pub mod_id: String,
+    pub table_kind: String,
     pub source: String,
     pub rel_path: String,
+    pub is_override: bool,
     pub drops: Vec<LootDropEntry>,
 }
 
@@ -121,8 +140,22 @@ pub struct DamageFamilyOverlap {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DamageTypeSummary {
+    pub id: String,
+    pub mod_id: String,
+    pub source: String,
+    pub family: String,
+    pub scaling: String,
+    pub exhaustion: f64,
+    pub effects: Option<String>,
+    pub rel_path: String,
+    pub is_override: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpgBalanceLensData {
     pub gear: Vec<RpgGearEntry>,
+    pub damage_types: Vec<DamageTypeSummary>,
     pub damage_families: Vec<DamageFamilyOverlap>,
     pub outlier_count: usize,
     pub overlapping_families: usize,
@@ -145,6 +178,7 @@ pub struct TweakerReport {
     pub scanned_jars: usize,
     pub cache_hits: usize,
     pub override_entries: usize,
+    pub vanilla_indexed: bool,
     pub recipes: RecipeLensData,
     pub tags: Vec<TagSummary>,
     pub worldgen: WorldgenLensData,
@@ -157,8 +191,19 @@ pub struct TweakerReport {
 // Unified 6-Lens Scanner (backed by SHA-256 cached `jar_index`)
 // ============================================================================
 
+/// Scan workspace mod JARs and live overrides (isolated mode without host base Minecraft lookup).
 pub fn scan_tweaker_workbench(workspace_dir: &Path) -> Result<TweakerReport> {
     let idx = index_workspace_data(workspace_dir, None)?;
+    Ok(build_report_from_index(workspace_dir, idx))
+}
+
+/// Scan workspace mod JARs, live overrides, AND base Minecraft (`data/minecraft/*`, `assets/minecraft/*`).
+pub fn scan_tweaker_workbench_with_base(workspace_dir: &Path) -> Result<TweakerReport> {
+    let mc_version = PackManifest::load(workspace_dir)
+        .map(|m| m.mc_version)
+        .unwrap_or_else(|_| "1.21.1".to_string());
+    let vanilla_jar = find_local_vanilla_jar(&mc_version);
+    let idx = index_workspace_data_with_vanilla(workspace_dir, None, vanilla_jar.as_deref())?;
     Ok(build_report_from_index(workspace_dir, idx))
 }
 
@@ -171,6 +216,7 @@ pub fn build_report_from_index(workspace_dir: &Path, idx: WorkspaceJarIndex) -> 
     let raw_entries: Vec<RawDatapackNode> = idx
         .entries
         .iter()
+        .filter(|e| !e.rel_path.starts_with("assets/"))
         .map(|e| RawDatapackNode {
             source: e.source.clone(),
             mod_id: e.mod_id.clone(),
@@ -186,6 +232,7 @@ pub fn build_report_from_index(workspace_dir: &Path, idx: WorkspaceJarIndex) -> 
         scanned_jars: idx.scanned_jars,
         cache_hits: idx.cache_hits,
         override_entries: idx.override_entries,
+        vanilla_indexed: idx.vanilla_indexed,
         recipes,
         tags,
         worldgen,
@@ -197,23 +244,48 @@ pub fn build_report_from_index(workspace_dir: &Path, idx: WorkspaceJarIndex) -> 
 
 fn analyze_recipes(idx: &WorkspaceJarIndex) -> RecipeLensData {
     let mut total_recipes = 0usize;
+    let mut items = Vec::new();
     let mut by_sig: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
 
     for e in idx.entries.iter().filter(|e| e.category == "recipe") {
         total_recipes += 1;
-        let rtype = e.summary.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let rtype = e
+            .summary
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let result = e
             .summary
             .get("result")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+
+        items.push(RecipeSummary {
+            id: e.resource_id.clone(),
+            recipe_type: rtype.clone(),
+            result: result.clone(),
+            source: e.source.clone(),
+            mod_id: e.mod_id.clone(),
+            rel_path: e.rel_path.clone(),
+            is_override: e.is_override,
+        });
+
         if result.is_empty() {
             continue;
         }
         let sig = if rtype.contains("crafting_shaped") {
-            let pat = e.summary.get("pattern").map(|v| v.to_string()).unwrap_or_default();
-            let key = e.summary.get("key").map(|v| v.to_string()).unwrap_or_default();
+            let pat = e
+                .summary
+                .get("pattern")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let key = e
+                .summary
+                .get("key")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
             if pat == "null" || key == "null" {
                 continue;
             }
@@ -247,6 +319,14 @@ fn analyze_recipes(idx: &WorkspaceJarIndex) -> RecipeLensData {
             .or_default()
             .push((e.resource_id.clone(), result, e.source.clone()));
     }
+
+    // Sort recipes: overrides first, then modded JARs, then base Minecraft, alphabetically within each group
+    items.sort_by(|a, b| {
+        b.is_override
+            .cmp(&a.is_override)
+            .then_with(|| (a.mod_id == "minecraft").cmp(&(b.mod_id == "minecraft")))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut collisions = Vec::new();
     for (signature, entries) in by_sig {
@@ -312,24 +392,28 @@ fn analyze_recipes(idx: &WorkspaceJarIndex) -> RecipeLensData {
 
     RecipeLensData {
         total_recipes,
+        items,
         collisions,
         unification_groups,
     }
 }
 
 fn analyze_tags(idx: &WorkspaceJarIndex) -> Vec<TagSummary> {
-    let mut merged: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
+    type MergedTag = (BTreeSet<String>, BTreeSet<String>, bool);
+    let mut merged: BTreeMap<(String, String), MergedTag> = BTreeMap::new();
     for e in idx.entries.iter().filter(|e| {
         matches!(
             e.category.as_str(),
-            "tag_item" | "tag_block" | "tag_damage_type"
+            "tag_item" | "tag_block" | "tag_damage_type" | "tag_entity_type" | "tag_biome"
         )
     }) {
         let entry = merged
             .entry((e.category.clone(), e.resource_id.clone()))
             .or_default();
         entry.1.insert(e.source.clone());
+        if e.is_override {
+            entry.2 = true;
+        }
         if let Some(vals) = e.summary.get("values").and_then(|v| v.as_array()) {
             for v in vals.iter().filter_map(|x| x.as_str()) {
                 entry.0.insert(v.to_string());
@@ -338,11 +422,12 @@ fn analyze_tags(idx: &WorkspaceJarIndex) -> Vec<TagSummary> {
     }
     merged
         .into_iter()
-        .map(|((category, tag_id), (vals, srcs))| TagSummary {
+        .map(|((category, tag_id), (vals, srcs, has_override))| TagSummary {
             category,
             tag_id,
             values: vals.into_iter().collect(),
             sources: srcs.into_iter().collect(),
+            has_override,
         })
         .collect()
 }
@@ -398,7 +483,14 @@ fn analyze_worldgen(idx: &WorkspaceJarIndex) -> WorldgenLensData {
         });
     }
 
-    let placed_features: Vec<PlacedFeatureInfo> = idx
+    structure_sets.sort_by(|a, b| {
+        b.duplicate_salt
+            .cmp(&a.duplicate_salt)
+            .then_with(|| b.crowded_warning.cmp(&a.crowded_warning))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut placed_features: Vec<PlacedFeatureInfo> = idx
         .entries
         .iter()
         .filter(|e| e.category == "placed_feature")
@@ -415,17 +507,27 @@ fn analyze_worldgen(idx: &WorkspaceJarIndex) -> WorldgenLensData {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
             let lower = e.resource_id.to_ascii_lowercase();
-            let is_ore_like = lower.contains("ore") || feature.to_ascii_lowercase().contains("ore");
+            let is_ore_like =
+                lower.contains("ore") || feature.to_ascii_lowercase().contains("ore");
             PlacedFeatureInfo {
                 id: e.resource_id.clone(),
+                mod_id: e.mod_id.clone(),
                 source: e.source.clone(),
                 rel_path: e.rel_path.clone(),
+                is_override: e.is_override,
                 feature,
                 placement_count,
                 is_ore_like,
             }
         })
         .collect();
+
+    placed_features.sort_by(|a, b| {
+        b.is_override
+            .cmp(&a.is_override)
+            .then_with(|| (a.mod_id == "minecraft").cmp(&(b.mod_id == "minecraft")))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     WorldgenLensData {
         structure_sets,
@@ -434,8 +536,29 @@ fn analyze_worldgen(idx: &WorkspaceJarIndex) -> WorldgenLensData {
     }
 }
 
+fn classify_loot_table_kind(resource_id: &str) -> &'static str {
+    let path = resource_id
+        .split_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(resource_id);
+    if path.starts_with("chests/") {
+        "chests"
+    } else if path.starts_with("entities/") {
+        "entities"
+    } else if path.starts_with("blocks/") {
+        "blocks"
+    } else if path.starts_with("gameplay/") {
+        "gameplay"
+    } else if path.starts_with("archaeology/") {
+        "archaeology"
+    } else {
+        "other"
+    }
+}
+
 fn analyze_loot_tables(idx: &WorkspaceJarIndex) -> Vec<LootTableSummary> {
-    idx.entries
+    let mut tables: Vec<LootTableSummary> = idx
+        .entries
         .iter()
         .filter(|e| e.category == "loot_table")
         .map(|e| {
@@ -458,15 +581,28 @@ fn analyze_loot_tables(idx: &WorkspaceJarIndex) -> Vec<LootTableSummary> {
                 .unwrap_or_default();
             LootTableSummary {
                 id: e.resource_id.clone(),
+                mod_id: e.mod_id.clone(),
+                table_kind: classify_loot_table_kind(&e.resource_id).to_string(),
                 source: e.source.clone(),
                 rel_path: e.rel_path.clone(),
+                is_override: e.is_override,
                 drops,
             }
         })
-        .collect()
+        .collect();
+
+    // Prioritize chest/entity/gameplay/archaeology loot tables and modded overrides first
+    tables.sort_by(|a, b| {
+        b.is_override
+            .cmp(&a.is_override)
+            .then_with(|| (a.table_kind == "blocks").cmp(&(b.table_kind == "blocks")))
+            .then_with(|| (a.mod_id == "minecraft").cmp(&(b.mod_id == "minecraft")))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tables
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct DumpGearRow {
     item_id: String,
     display_name: Option<String>,
@@ -476,6 +612,266 @@ struct DumpGearRow {
     armor: Option<f64>,
     toughness: Option<f64>,
     durability: Option<u32>,
+}
+
+fn pretty_item_name(item_id: &str) -> String {
+    let short = item_id.split_once(':').map(|(_, p)| p).unwrap_or(item_id);
+    short
+        .split(['_', '/'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+type VanillaGearTuple = (&'static str, Option<f64>, Option<f64>, Option<f64>, Option<f64>, u32);
+
+fn vanilla_gear_stats(item_id: &str) -> Option<DumpGearRow> {
+    let path = item_id.strip_prefix("minecraft:")?;
+    // (kind, attack_damage, attack_speed, armor, toughness, durability)
+    let stats: VanillaGearTuple = match path {
+        // Swords (attack speed 1.6)
+        "wooden_sword" => ("weapon", Some(4.0), Some(1.6), None, None, 59),
+        "golden_sword" => ("weapon", Some(4.0), Some(1.6), None, None, 32),
+        "stone_sword" => ("weapon", Some(5.0), Some(1.6), None, None, 131),
+        "iron_sword" => ("weapon", Some(6.0), Some(1.6), None, None, 250),
+        "diamond_sword" => ("weapon", Some(7.0), Some(1.6), None, None, 1561),
+        "netherite_sword" => ("weapon", Some(8.0), Some(1.6), None, None, 2031),
+        // Axes
+        "wooden_axe" => ("weapon", Some(7.0), Some(0.8), None, None, 59),
+        "golden_axe" => ("weapon", Some(7.0), Some(1.0), None, None, 32),
+        "stone_axe" => ("weapon", Some(9.0), Some(0.8), None, None, 131),
+        "iron_axe" => ("weapon", Some(9.0), Some(0.9), None, None, 250),
+        "diamond_axe" => ("weapon", Some(9.0), Some(1.0), None, None, 1561),
+        "netherite_axe" => ("weapon", Some(10.0), Some(1.0), None, None, 2031),
+        // Pickaxes
+        "wooden_pickaxe" => ("tool", Some(2.0), Some(1.2), None, None, 59),
+        "golden_pickaxe" => ("tool", Some(2.0), Some(1.2), None, None, 32),
+        "stone_pickaxe" => ("tool", Some(3.0), Some(1.2), None, None, 131),
+        "iron_pickaxe" => ("tool", Some(4.0), Some(1.2), None, None, 250),
+        "diamond_pickaxe" => ("tool", Some(5.0), Some(1.2), None, None, 1561),
+        "netherite_pickaxe" => ("tool", Some(6.0), Some(1.2), None, None, 2031),
+        // Ranged / special weapons
+        "trident" => ("weapon", Some(9.0), Some(1.1), None, None, 250),
+        "mace" => ("weapon", Some(6.0), Some(0.6), None, None, 500),
+        "bow" => ("ranged", None, None, None, None, 384),
+        "crossbow" => ("ranged", None, None, None, None, 465),
+        "shield" => ("shield", None, None, None, None, 336),
+        // Leather armor
+        "leather_helmet" => ("armor", None, None, Some(1.0), Some(0.0), 55),
+        "leather_chestplate" => ("armor", None, None, Some(3.0), Some(0.0), 80),
+        "leather_leggings" => ("armor", None, None, Some(2.0), Some(0.0), 75),
+        "leather_boots" => ("armor", None, None, Some(1.0), Some(0.0), 65),
+        // Chainmail armor
+        "chainmail_helmet" => ("armor", None, None, Some(2.0), Some(0.0), 165),
+        "chainmail_chestplate" => ("armor", None, None, Some(5.0), Some(0.0), 240),
+        "chainmail_leggings" => ("armor", None, None, Some(4.0), Some(0.0), 225),
+        "chainmail_boots" => ("armor", None, None, Some(1.0), Some(0.0), 195),
+        // Golden armor
+        "golden_helmet" => ("armor", None, None, Some(2.0), Some(0.0), 77),
+        "golden_chestplate" => ("armor", None, None, Some(5.0), Some(0.0), 112),
+        "golden_leggings" => ("armor", None, None, Some(3.0), Some(0.0), 105),
+        "golden_boots" => ("armor", None, None, Some(1.0), Some(0.0), 91),
+        // Iron armor
+        "iron_helmet" => ("armor", None, None, Some(2.0), Some(0.0), 165),
+        "iron_chestplate" => ("armor", None, None, Some(6.0), Some(0.0), 240),
+        "iron_leggings" => ("armor", None, None, Some(5.0), Some(0.0), 225),
+        "iron_boots" => ("armor", None, None, Some(2.0), Some(0.0), 195),
+        // Diamond armor
+        "diamond_helmet" => ("armor", None, None, Some(3.0), Some(2.0), 363),
+        "diamond_chestplate" => ("armor", None, None, Some(8.0), Some(2.0), 528),
+        "diamond_leggings" => ("armor", None, None, Some(6.0), Some(2.0), 495),
+        "diamond_boots" => ("armor", None, None, Some(3.0), Some(2.0), 429),
+        // Netherite armor
+        "netherite_helmet" => ("armor", None, None, Some(3.0), Some(3.0), 407),
+        "netherite_chestplate" => ("armor", None, None, Some(8.0), Some(3.0), 592),
+        "netherite_leggings" => ("armor", None, None, Some(6.0), Some(3.0), 555),
+        "netherite_boots" => ("armor", None, None, Some(3.0), Some(3.0), 481),
+        "turtle_helmet" => ("armor", None, None, Some(2.0), Some(0.0), 275),
+        _ => return None,
+    };
+
+    Some(DumpGearRow {
+        item_id: item_id.to_string(),
+        display_name: Some(pretty_item_name(item_id)),
+        kind: Some(stats.0.to_string()),
+        attack_damage: stats.1,
+        attack_speed: stats.2,
+        armor: stats.3,
+        toughness: stats.4,
+        durability: Some(stats.5),
+    })
+}
+
+fn infer_gear_kind_from_id(item_id: &str) -> Option<&'static str> {
+    let path = item_id
+        .split_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(item_id)
+        .to_ascii_lowercase();
+    if path.contains("block")
+        || path.contains("ingot")
+        || path.contains("nugget")
+        || path.contains("template")
+        || path.contains("trim")
+        || path.contains("stand")
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = path.split(['_', '/']).collect();
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "sword"
+                | "greatsword"
+                | "longsword"
+                | "katana"
+                | "rapier"
+                | "dagger"
+                | "cutlass"
+                | "scimitar"
+                | "saber"
+                | "claymore"
+                | "spear"
+                | "halberd"
+                | "glaive"
+                | "lance"
+                | "scythe"
+                | "mace"
+                | "warhammer"
+                | "battleaxe"
+                | "trident"
+        )
+    }) {
+        Some("weapon")
+    } else if tokens
+        .iter()
+        .any(|t| matches!(*t, "bow" | "crossbow" | "longbow" | "shortbow" | "staff" | "wand"))
+    {
+        Some("ranged")
+    } else if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "helmet" | "chestplate" | "leggings" | "boots" | "cuirass" | "greaves" | "gauntlets"
+        )
+    }) {
+        Some("armor")
+    } else if tokens.contains(&"shield") {
+        Some("shield")
+    } else if tokens
+        .iter()
+        .any(|t| matches!(*t, "axe" | "pickaxe" | "shovel" | "hoe" | "paxel" | "hammer"))
+    {
+        Some("tool")
+    } else {
+        None
+    }
+}
+
+fn discover_indexed_gear(idx: &WorkspaceJarIndex) -> BTreeMap<String, DumpGearRow> {
+    let mut map: BTreeMap<String, DumpGearRow> = BTreeMap::new();
+
+    // 1. Discover items explicitly tagged in weapon/tool/armor item tags
+    for e in idx.entries.iter().filter(|e| e.category == "tag_item") {
+        let tid = e.resource_id.to_ascii_lowercase();
+        let tag_kind = if tid.ends_with(":swords")
+            || tid.contains(":tools/melee_weapon")
+            || tid.contains(":tools/swords")
+            || tid.contains(":tools/spears")
+            || tid.ends_with(":tridents")
+            || tid.ends_with(":maces")
+        {
+            Some("weapon")
+        } else if tid.contains("head_armor")
+            || tid.contains("chest_armor")
+            || tid.contains("leg_armor")
+            || tid.contains("foot_armor")
+            || tid.contains(":armors")
+        {
+            Some("armor")
+        } else if tid.contains(":tools/bows")
+            || tid.contains(":tools/crossbows")
+            || tid.contains(":tools/ranged_weapon")
+        {
+            Some("ranged")
+        } else if tid.contains(":tools/shields") {
+            Some("shield")
+        } else if tid.ends_with(":axes")
+            || tid.ends_with(":pickaxes")
+            || tid.ends_with(":shovels")
+            || tid.ends_with(":hoes")
+        {
+            Some("tool")
+        } else {
+            None
+        };
+
+        if let Some(kind) = tag_kind {
+            if let Some(vals) = e.summary.get("values").and_then(|v| v.as_array()) {
+                for item_id in vals.iter().filter_map(|x| x.as_str()) {
+                    if item_id.starts_with('#') {
+                        continue;
+                    }
+                    map.entry(item_id.to_string()).or_insert_with(|| {
+                        vanilla_gear_stats(item_id).unwrap_or_else(|| DumpGearRow {
+                            item_id: item_id.to_string(),
+                            display_name: Some(pretty_item_name(item_id)),
+                            kind: Some(kind.to_string()),
+                            attack_damage: None,
+                            attack_speed: None,
+                            armor: None,
+                            toughness: None,
+                            durability: None,
+                        })
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Discover weapon/tool/armor items from `item_model` assets and `recipe` outputs
+    for e in &idx.entries {
+        let candidate_id = match e.category.as_str() {
+            "item_model" => Some(e.resource_id.as_str()),
+            "recipe" => e
+                .summary
+                .get("result")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        };
+        let Some(item_id) = candidate_id else {
+            continue;
+        };
+        if map.contains_key(item_id) {
+            continue;
+        }
+        if let Some(v_row) = vanilla_gear_stats(item_id) {
+            map.insert(item_id.to_string(), v_row);
+        } else if let Some(kind) = infer_gear_kind_from_id(item_id) {
+            map.insert(
+                item_id.to_string(),
+                DumpGearRow {
+                    item_id: item_id.to_string(),
+                    display_name: Some(pretty_item_name(item_id)),
+                    kind: Some(kind.to_string()),
+                    attack_damage: None,
+                    attack_speed: None,
+                    armor: None,
+                    toughness: None,
+                    durability: None,
+                },
+            );
+        }
+    }
+
+    map
 }
 
 fn classify_damage_family(id: &str, effects: Option<&str>) -> String {
@@ -498,17 +894,18 @@ fn classify_damage_family(id: &str, effects: Option<&str>) -> String {
     } else if l.contains("holy") || l.contains("radiant") || l.contains("light") {
         "holy".to_string()
     } else {
-        "other".to_string()
+        "physical".to_string()
     }
 }
 
 fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBalanceLensData {
-    // 1. Optional runtime gear dump (Netherite Z-score outlier audit)
+    // 1. Seed gear from indexed JARs + base Minecraft, then overlay optional runtime gear dump
+    let mut gear_map = discover_indexed_gear(idx);
+
     let dump_candidates = [
         workspace_dir.join("kubejs/exported/gear_stats.json"),
         workspace_dir.join(".studio/dumps/gear_stats.json"),
     ];
-    let mut raw_gear: Vec<DumpGearRow> = Vec::new();
     let mut has_runtime_dump = false;
     for p in dump_candidates {
         if let Ok(raw) = fs::read_to_string(&p) {
@@ -520,7 +917,9 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
                 };
                 if let Some(a) = arr_val {
                     if let Ok(rows) = serde_json::from_value::<Vec<DumpGearRow>>(a) {
-                        raw_gear = rows;
+                        for row in rows {
+                            gear_map.insert(row.item_id.clone(), row);
+                        }
                         has_runtime_dump = true;
                         break;
                     }
@@ -528,6 +927,8 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
             }
         }
     }
+
+    let raw_gear: Vec<DumpGearRow> = gear_map.into_values().collect();
 
     // Compute Netherite Z-score & % vs Netherite (Weapon baseline: 12.8 DPS; Armor baseline: 11.0 per piece)
     let weapon_dps_vals: Vec<f64> = raw_gear
@@ -571,7 +972,7 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
                 "normal"
             };
             (z, Some(pct), lvl.to_string())
-        } else if is_armor {
+        } else if is_armor && g.armor.is_some() {
             let score = g.armor.unwrap_or(0.0) + g.toughness.unwrap_or(0.0);
             let pct = ((score / 11.0) * 100.0).round();
             let lvl = if pct >= 180.0 {
@@ -589,7 +990,7 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
         };
 
         gear.push(RpgGearEntry {
-            display_name: g.display_name.unwrap_or_else(|| g.item_id.clone()),
+            display_name: g.display_name.unwrap_or_else(|| pretty_item_name(&g.item_id)),
             item_id: g.item_id,
             mod_id,
             kind: g
@@ -607,12 +1008,54 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
         });
     }
 
-    // 2. Elemental DamageType overlaps
+    gear.sort_by(|a, b| {
+        (a.outlier_level == "normal")
+            .cmp(&(b.outlier_level == "normal"))
+            .then_with(|| (a.mod_id == "minecraft").cmp(&(b.mod_id == "minecraft")))
+            .then_with(|| {
+                b.pct_vs_netherite
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.pct_vs_netherite.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+
+    // 2. All individual DamageType entries + Elemental DamageType overlaps
+    let mut damage_types = Vec::new();
     let mut by_family: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     for e in idx.entries.iter().filter(|e| e.category == "damage_type") {
-        let effects = e.summary.get("effects").and_then(|v| v.as_str());
-        let fam = classify_damage_family(&e.resource_id, effects);
-        if fam == "other" {
+        let effects = e
+            .summary
+            .get("effects")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let scaling = e
+            .summary
+            .get("scaling")
+            .and_then(|v| v.as_str())
+            .unwrap_or("when_caused_by_living_non_player")
+            .to_string();
+        let exhaustion = e
+            .summary
+            .get("exhaustion")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let fam = classify_damage_family(&e.resource_id, effects.as_deref());
+
+        damage_types.push(DamageTypeSummary {
+            id: e.resource_id.clone(),
+            mod_id: e.mod_id.clone(),
+            source: e.source.clone(),
+            family: fam.clone(),
+            scaling,
+            exhaustion,
+            effects,
+            rel_path: e.rel_path.clone(),
+            is_override: e.is_override,
+        });
+
+        if fam == "physical" {
             continue;
         }
         let slot = by_family.entry(fam).or_default();
@@ -624,6 +1067,13 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
             .unwrap_or_else(|| e.mod_id.clone());
         slot.1.insert(ns);
     }
+
+    damage_types.sort_by(|a, b| {
+        b.is_override
+            .cmp(&a.is_override)
+            .then_with(|| (a.mod_id == "minecraft").cmp(&(b.mod_id == "minecraft")))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut damage_families = Vec::new();
     let mut overlapping_families = 0usize;
@@ -642,6 +1092,7 @@ fn analyze_rpg_balance(workspace_dir: &Path, idx: &WorkspaceJarIndex) -> RpgBala
 
     RpgBalanceLensData {
         gear,
+        damage_types,
         damage_families,
         outlier_count,
         overlapping_families,
@@ -690,7 +1141,7 @@ pub fn tweak_remove_recipe(
     append_managed_kubejs_block(
         workspace_dir,
         "recipes",
-        &format!("Remove colliding recipe {recipe_id}"),
+        &format!("Remove recipe {recipe_id}"),
         &code,
         dry_run,
         skip_snapshot,
@@ -835,6 +1286,8 @@ pub fn tweak_override_tag(
     let folder = match category {
         "tag_block" => layout.block_tags_dir.as_str(),
         "tag_damage_type" => layout.damage_type_tags_dir.as_str(),
+        "tag_entity_type" => "tags/entity_type",
+        "tag_biome" => "tags/worldgen/biome",
         _ => layout.item_tags_dir.as_str(),
     };
     let rel = managed_datapack_rel_path(workspace_dir, &format!("{ns}/{folder}/{name}.json"));
@@ -900,7 +1353,7 @@ pub fn tweak_override_structure_set(
     )
 }
 
-/// Lens 3b: Disable a duplicate ore `placed_feature` by writing an empty placement override.
+/// Lens 3b: Disable a `placed_feature` by writing an empty placement override.
 pub fn tweak_disable_placed_feature(
     workspace_dir: &Path,
     feature_id: &str,
@@ -1090,10 +1543,10 @@ mod tests {
         let mods = dir.path().join("mods");
         fs::create_dir_all(&mods).unwrap();
 
-        // Mod A + Mod B with duplicate crafting recipe, duplicate tin ingot, duplicate structure salt, loot drop, and fire damage types
+        // Mod A + Mod B with duplicate crafting recipe, duplicate tin ingot, duplicate structure salt, loot drop, sword, and fire damage types
         for (jar_name, mod_id, output) in [
-            ("mod_a.jar", "mod_a", "mod_a:gear_a"),
-            ("mod_b.jar", "mod_b", "mod_b:gear_b"),
+            ("mod_a.jar", "mod_a", "mod_a:flame_sword"),
+            ("mod_b.jar", "mod_b", "mod_b:ruby_chestplate"),
         ] {
             let f = fs::File::create(mods.join(jar_name)).unwrap();
             let mut z = zip::ZipWriter::new(f);
@@ -1137,10 +1590,13 @@ mod tests {
         }
 
         let report = scan_tweaker_workbench(dir.path()).unwrap();
+        assert_eq!(report.recipes.items.len(), 2);
         assert_eq!(report.recipes.collisions.len(), 1);
         assert_eq!(report.recipes.unification_groups.len(), 1);
         assert_eq!(report.worldgen.duplicate_salt_count, 2);
         assert_eq!(report.loot_tables.len(), 2);
+        assert_eq!(report.rpg.gear.len(), 2);
+        assert_eq!(report.rpg.damage_types.len(), 2);
         assert_eq!(report.rpg.overlapping_families, 1);
 
         // Apply structure salt override & verify managed datapack written
@@ -1162,7 +1618,7 @@ mod tests {
         assert!(preview.after.contains("987654321"));
 
         // Ban item generates both server + client hide scripts
-        let ban_previews = tweak_ban_item(dir.path(), "mod_b:gear_b", false, false).unwrap();
+        let ban_previews = tweak_ban_item(dir.path(), "mod_b:ruby_chestplate", false, false).unwrap();
         assert_eq!(ban_previews.len(), 2);
         assert!(dir
             .path()

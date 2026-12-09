@@ -9,6 +9,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(target_os = "windows")]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAppOption {
     pub id: String,
@@ -24,19 +27,176 @@ pub struct DetectedExternalApps {
     pub git_terminals: Vec<ExternalAppOption>,
 }
 
-fn which_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
+/// Returns true if `p` exists as an executable file or Windows AppExecutionAlias reparse point.
+fn path_is_executable(p: &Path) -> bool {
+    if p.is_file() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            return !meta.is_dir();
         }
-        #[cfg(target_os = "windows")]
+    }
+    false
+}
+
+fn which_in_path(bin: &str) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            #[cfg(target_os = "windows")]
+            {
+                for ext in ["exe", "cmd", "bat"] {
+                    let with_ext = dir.join(format!("{bin}.{ext}"));
+                    if path_is_executable(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+            let candidate = dir.join(bin);
+            if path_is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("where.exe")
+            .arg(bin)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
         {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{bin}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let p = PathBuf::from(line.trim());
+                    if path_is_executable(&p) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+struct WinUninstallEntry {
+    display_name: String,
+    install_location: Option<PathBuf>,
+    display_icon: Option<PathBuf>,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_uninstall_entries() -> &'static [WinUninstallEntry] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<WinUninstallEntry>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut entries = Vec::new();
+        for key in [
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let Ok(out) = Command::new("reg.exe")
+                .args(["query", key, "/s"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut cur_name: Option<String> = None;
+            let mut cur_loc: Option<PathBuf> = None;
+            let mut cur_icon: Option<PathBuf> = None;
+
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.starts_with("HKEY_") {
+                    if let Some(name) = cur_name.take() {
+                        entries.push(WinUninstallEntry {
+                            display_name: name,
+                            install_location: cur_loc.take(),
+                            display_icon: cur_icon.take(),
+                        });
+                    } else {
+                        cur_loc = None;
+                        cur_icon = None;
+                    }
+                    continue;
+                }
+                if let Some((val_name, rest)) = line.split_once("REG_SZ") {
+                    let k = val_name.trim();
+                    let v = rest.trim().trim_matches('"');
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("DisplayName") {
+                        cur_name = Some(v.to_string());
+                    } else if k.eq_ignore_ascii_case("InstallLocation") {
+                        cur_loc = Some(PathBuf::from(v));
+                    } else if k.eq_ignore_ascii_case("DisplayIcon") {
+                        let icon_path = v.split(',').next().unwrap_or(v).trim().trim_matches('"');
+                        if !icon_path.is_empty() {
+                            cur_icon = Some(PathBuf::from(icon_path));
+                        }
+                    }
+                }
+            }
+            if let Some(name) = cur_name {
+                entries.push(WinUninstallEntry {
+                    display_name: name,
+                    install_location: cur_loc,
+                    display_icon: cur_icon,
+                });
+            }
+        }
+        entries
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn find_from_windows_registry(name_needle: &str, exe_names: &[&str]) -> Option<PathBuf> {
+    let needle = name_needle.to_ascii_lowercase();
+    for entry in windows_uninstall_entries() {
+        if !entry.display_name.to_ascii_lowercase().contains(&needle) {
+            continue;
+        }
+        if let Some(loc) = &entry.install_location {
+            for exe in exe_names {
+                let candidate = loc.join(exe);
+                if path_is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(icon) = &entry.display_icon {
+            if icon
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && path_is_executable(icon)
+            {
+                let fname = icon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !fname.contains("unins") {
+                    return Some(icon.clone());
+                }
+            }
+            if let Some(parent) = icon.parent() {
+                for exe in exe_names {
+                    let candidate = parent.join(exe);
+                    if path_is_executable(&candidate) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -51,16 +211,18 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
         let pf = std::env::var("ProgramFiles").ok().map(PathBuf::from);
         let pf86 = std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from);
 
+        // Always prefer native GUI `.exe` over `.cmd` shims to avoid cmd.exe quote-stripping issues.
         let candidates: Vec<PathBuf> = match id {
             "vscode" => {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
-                    v.push(l.join("Programs").join("Microsoft VS Code").join("bin").join("code.cmd"));
                     v.push(l.join("Programs").join("Microsoft VS Code").join("Code.exe"));
                 }
                 if let Some(p) = &pf {
-                    v.push(p.join("Microsoft VS Code").join("bin").join("code.cmd"));
                     v.push(p.join("Microsoft VS Code").join("Code.exe"));
+                }
+                if let Some(p86) = &pf86 {
+                    v.push(p86.join("Microsoft VS Code").join("Code.exe"));
                 }
                 v
             }
@@ -68,6 +230,10 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
                     v.push(l.join("Programs").join("cursor").join("Cursor.exe"));
+                    v.push(l.join("cursor").join("Cursor.exe"));
+                }
+                if let Some(p) = &pf {
+                    v.push(p.join("Cursor").join("Cursor.exe"));
                 }
                 v
             }
@@ -75,6 +241,7 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
                     v.push(l.join("Programs").join("Zed").join("Zed.exe"));
+                    v.push(l.join("Zed").join("Zed.exe"));
                 }
                 v
             }
@@ -83,8 +250,16 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
                 if let Some(l) = &local {
                     v.push(l.join("Programs").join("VSCodium").join("VSCodium.exe"));
                 }
+                if let Some(p) = &pf {
+                    v.push(p.join("VSCodium").join("VSCodium.exe"));
+                }
                 v
             }
+            "sublime" => [pf.clone(), pf86.clone()]
+                .into_iter()
+                .flatten()
+                .map(|b| b.join("Sublime Text").join("sublime_text.exe"))
+                .collect(),
             "notepadpp" => [pf, pf86]
                 .into_iter()
                 .flatten()
@@ -92,14 +267,31 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
                 .collect(),
             _ => Vec::new(),
         };
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        if let Some(found) = candidates.into_iter().find(|p| path_is_executable(p)) {
             return Some(found);
         }
+
+        let reg_lookup: Option<(&str, &[&str])> = match id {
+            "vscode" => Some(("Visual Studio Code", &["Code.exe"])),
+            "cursor" => Some(("Cursor", &["Cursor.exe"])),
+            "zed" => Some(("Zed", &["Zed.exe"])),
+            "codium" => Some(("VSCodium", &["VSCodium.exe"])),
+            "sublime" => Some(("Sublime Text", &["sublime_text.exe"])),
+            "notepadpp" => Some(("Notepad++", &["notepad++.exe"])),
+            _ => None,
+        };
+        if let Some((needle, exes)) = reg_lookup {
+            if let Some(found) = find_from_windows_registry(needle, exes) {
+                return Some(found);
+            }
+        }
+
         let cli = match id {
             "vscode" => Some("code"),
             "cursor" => Some("cursor"),
             "zed" => Some("zed"),
             "codium" => Some("codium"),
+            "sublime" => Some("subl"),
             "notepadpp" => Some("notepad++"),
             _ => None,
         };
@@ -113,6 +305,7 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
             "cursor" => Some("cursor"),
             "zed" => Some("zed"),
             "codium" => Some("codium"),
+            "sublime" => Some("subl"),
             _ => None,
         };
         if let Some(found) = cli.and_then(which_in_path) {
@@ -123,6 +316,7 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
             "cursor" => Some("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
             "zed" => Some("/Applications/Zed.app/Contents/MacOS/cli"),
             "codium" => Some("/Applications/VSCodium.app/Contents/Resources/app/bin/codium"),
+            "sublime" => Some("/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"),
             _ => None,
         };
         app_path.map(PathBuf::from).filter(|p| p.is_file())
@@ -135,6 +329,7 @@ fn find_editor_binary(id: &str) -> Option<PathBuf> {
             "cursor" => Some("cursor"),
             "zed" => Some("zed"),
             "codium" => Some("codium"),
+            "sublime" => Some("subl"),
             _ => None,
         };
         cli.and_then(which_in_path)
@@ -145,22 +340,41 @@ fn find_launcher_binary(id: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        let appdata = std::env::var("APPDATA").ok().map(PathBuf::from);
+        let userprofile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
         let pf = std::env::var("ProgramFiles").ok().map(PathBuf::from);
+        let pf86 = std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from);
+
         let candidates: Vec<PathBuf> = match id {
             "prism" => {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
                     v.push(l.join("Programs").join("PrismLauncher").join("prismlauncher.exe"));
+                    v.push(l.join("PrismLauncher").join("prismlauncher.exe"));
+                }
+                if let Some(a) = &appdata {
+                    v.push(a.join("PrismLauncher").join("prismlauncher.exe"));
                 }
                 if let Some(p) = &pf {
                     v.push(p.join("PrismLauncher").join("prismlauncher.exe"));
+                }
+                if let Some(u) = &userprofile {
+                    v.push(
+                        u.join("scoop")
+                            .join("apps")
+                            .join("prismlauncher")
+                            .join("current")
+                            .join("prismlauncher.exe"),
+                    );
                 }
                 v
             }
             "modrinth" => {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
+                    v.push(l.join("Modrinth App").join("Modrinth App.exe"));
                     v.push(l.join("Programs").join("Modrinth App").join("Modrinth App.exe"));
+                    v.push(l.join("ModrinthApp").join("Modrinth App.exe"));
                 }
                 if let Some(p) = &pf {
                     v.push(p.join("Modrinth App").join("Modrinth App.exe"));
@@ -171,14 +385,35 @@ fn find_launcher_binary(id: &str) -> Option<PathBuf> {
                 let mut v = Vec::new();
                 if let Some(l) = &local {
                     v.push(l.join("Programs").join("CurseForge Windows").join("CurseForge.exe"));
+                    v.push(l.join("CurseForge Windows").join("CurseForge.exe"));
+                }
+                if let Some(p) = &pf {
+                    v.push(p.join("CurseForge Windows").join("CurseForge.exe"));
+                    v.push(p.join("Overwolf").join("OverwolfLauncher.exe"));
+                }
+                if let Some(p86) = &pf86 {
+                    v.push(p86.join("Overwolf").join("OverwolfLauncher.exe"));
                 }
                 v
             }
             _ => Vec::new(),
         };
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        if let Some(found) = candidates.into_iter().find(|p| path_is_executable(p)) {
             return Some(found);
         }
+
+        let reg_lookup: Option<(&str, &[&str])> = match id {
+            "prism" => Some(("Prism Launcher", &["prismlauncher.exe"])),
+            "modrinth" => Some(("Modrinth App", &["Modrinth App.exe"])),
+            "curseforge" => Some(("CurseForge", &["CurseForge.exe", "OverwolfLauncher.exe"])),
+            _ => None,
+        };
+        if let Some((needle, exes)) = reg_lookup {
+            if let Some(found) = find_from_windows_registry(needle, exes) {
+                return Some(found);
+            }
+        }
+
         let cli = match id {
             "prism" => Some("prismlauncher"),
             "modrinth" => Some("modrinth-app"),
@@ -213,16 +448,73 @@ fn find_git_or_terminal_binary(id: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        let pf = std::env::var("ProgramFiles").ok().map(PathBuf::from);
         match id {
-            "github-desktop" => local
-                .map(|l| l.join("GitHubDesktop").join("GitHubDesktop.exe"))
-                .filter(|p| p.is_file()),
-            "fork" => local
-                .map(|l| l.join("Fork").join("Fork.exe"))
-                .filter(|p| p.is_file()),
-            "terminal" => which_in_path("wt")
-                .or_else(|| which_in_path("pwsh"))
-                .or_else(|| Some(PathBuf::from("powershell.exe"))),
+            "github-desktop" => {
+                if let Some(l) = &local {
+                    let direct = l.join("GitHubDesktop").join("GitHubDesktop.exe");
+                    if path_is_executable(&direct) {
+                        return Some(direct);
+                    }
+                    if let Ok(rd) = std::fs::read_dir(l.join("GitHubDesktop")) {
+                        let mut app_dirs: Vec<PathBuf> = rd
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("app-"))
+                            })
+                            .collect();
+                        app_dirs.sort();
+                        if let Some(latest) = app_dirs.pop() {
+                            let exe = latest.join("GitHubDesktop.exe");
+                            if path_is_executable(&exe) {
+                                return Some(exe);
+                            }
+                        }
+                    }
+                }
+                find_from_windows_registry("GitHub Desktop", &["GitHubDesktop.exe"])
+            }
+            "fork" => {
+                if let Some(l) = &local {
+                    for sub in [
+                        l.join("Fork").join("Fork.exe"),
+                        l.join("Fork").join("current").join("Fork.exe"),
+                    ] {
+                        if path_is_executable(&sub) {
+                            return Some(sub);
+                        }
+                    }
+                }
+                find_from_windows_registry("Fork", &["Fork.exe"])
+            }
+            "git-bash" => {
+                let mut candidates = Vec::new();
+                if let Some(p) = &pf {
+                    candidates.push(p.join("Git").join("git-bash.exe"));
+                }
+                if let Some(l) = &local {
+                    candidates.push(l.join("Programs").join("Git").join("git-bash.exe"));
+                }
+                candidates
+                    .into_iter()
+                    .find(|p| path_is_executable(p))
+                    .or_else(|| which_in_path("git-bash"))
+            }
+            "terminal" => {
+                if let Some(l) = &local {
+                    let wt_alias = l.join("Microsoft").join("WindowsApps").join("wt.exe");
+                    if path_is_executable(&wt_alias) {
+                        return Some(wt_alias);
+                    }
+                }
+                which_in_path("wt")
+                    .or_else(|| which_in_path("pwsh"))
+                    .or_else(|| which_in_path("powershell"))
+                    .or_else(|| Some(PathBuf::from("powershell.exe")))
+            }
             _ => None,
         }
     }
@@ -230,7 +522,9 @@ fn find_git_or_terminal_binary(id: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         match id {
-            "github-desktop" => Some(PathBuf::from("/Applications/GitHub Desktop.app")).filter(|p| p.exists()),
+            "github-desktop" => {
+                Some(PathBuf::from("/Applications/GitHub Desktop.app")).filter(|p| p.exists())
+            }
             "fork" => Some(PathBuf::from("/Applications/Fork.app")).filter(|p| p.exists()),
             "terminal" => {
                 let iterm = PathBuf::from("/Applications/iTerm.app");
@@ -266,6 +560,7 @@ pub fn detect_external_apps() -> DetectedExternalApps {
         ("cursor", "Cursor"),
         ("zed", "Zed"),
         ("codium", "VSCodium"),
+        ("sublime", "Sublime Text"),
         ("notepadpp", "Notepad++"),
     ] {
         let bin = find_editor_binary(id);
@@ -303,6 +598,7 @@ pub fn detect_external_apps() -> DetectedExternalApps {
     let git_terminals = [
         ("github-desktop", "GitHub Desktop"),
         ("fork", "Fork"),
+        ("git-bash", "Git Bash"),
         ("terminal", "Terminal"),
     ]
     .into_iter()
@@ -333,13 +629,13 @@ pub fn build_editor_args(
 ) -> Vec<String> {
     let path_str = target_path.to_string_lossy().to_string();
     match editor_id {
-        "vscode" | "cursor" | "codium" | "zed" => {
+        "vscode" | "cursor" | "codium" | "zed" | "sublime" => {
             if let Some(ln) = line {
                 let goto_target = match col {
                     Some(c) => format!("{path_str}:{ln}:{c}"),
                     None => format!("{path_str}:{ln}"),
                 };
-                if editor_id == "zed" {
+                if editor_id == "zed" || editor_id == "sublime" {
                     vec![goto_target]
                 } else {
                     vec!["--goto".to_string(), goto_target]
@@ -370,7 +666,7 @@ pub fn resolve_editor_id(preferred: Option<&str>) -> String {
             return id.to_string();
         }
     }
-    for id in ["vscode", "cursor", "zed", "codium", "notepadpp"] {
+    for id in ["vscode", "cursor", "zed", "codium", "sublime", "notepadpp"] {
         if find_editor_binary(id).is_some() {
             return id.to_string();
         }
@@ -402,7 +698,12 @@ pub fn open_in_editor(
         CoreError::Other(format!("External editor `{resolved}` is not installed."))
     })?;
     let args = build_editor_args(&resolved, target_path, line, col);
-    spawn_detached(&bin, &args, target_path.parent())?;
+    let cwd = if target_path.is_dir() {
+        Some(target_path)
+    } else {
+        target_path.parent()
+    };
+    spawn_detached(&bin, &args, cwd)?;
     Ok(resolved)
 }
 
@@ -432,7 +733,19 @@ pub fn open_in_launcher(workspace_dir: &Path, preferred_launcher: Option<&str>) 
         }
         #[cfg(not(target_os = "macos"))]
         {
-            spawn_detached(&bin, &[], Some(workspace_dir))?;
+            let is_overwolf = bin
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("OverwolfLauncher.exe"));
+            let args: Vec<String> = if is_overwolf {
+                vec![
+                    "-launchapp".to_string(),
+                    "cchhcaiapeikjbdbpfplgmpobbcdkdaphclbmkbj".to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+            spawn_detached(&bin, &args, Some(workspace_dir))?;
         }
         return Ok(id);
     }
@@ -441,7 +754,7 @@ pub fn open_in_launcher(workspace_dir: &Path, preferred_launcher: Option<&str>) 
     Ok("folder".to_string())
 }
 
-/// Open the workspace in a Git client (GitHub Desktop, Fork) or an OS terminal window.
+/// Open the workspace in a Git client (GitHub Desktop, Fork, Git Bash) or an OS terminal window.
 pub fn open_in_git_or_terminal(
     workspace_dir: &Path,
     preferred_client: Option<&str>,
@@ -457,7 +770,7 @@ pub fn open_in_git_or_terminal(
         .filter(|s| !s.is_empty() && *s != "auto")
         .and_then(|id| find_git_or_terminal_binary(id).map(|b| (id.to_string(), b)))
         .or_else(|| {
-            ["github-desktop", "fork", "terminal"]
+            ["github-desktop", "fork", "git-bash", "terminal"]
                 .into_iter()
                 .find_map(|id| find_git_or_terminal_binary(id).map(|b| (id.to_string(), b)))
         });
@@ -479,15 +792,26 @@ pub fn open_in_git_or_terminal(
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if bin_name.starts_with("wt") {
-                    Command::new(&bin)
-                        .args(["-d", &dir_str])
-                        .spawn()?;
+                    Command::new(&bin).args(["-d", &dir_str]).spawn()?;
                 } else {
-                    Command::new("cmd")
-                        .args(["/C", "start", "powershell", "-NoExit", "-Command", &format!("Set-Location -LiteralPath '{dir_str}'")])
-                        .creation_flags(CREATE_NO_WINDOW)
+                    Command::new(&bin)
+                        .current_dir(workspace_dir)
+                        .arg("-NoExit")
+                        .creation_flags(CREATE_NEW_CONSOLE)
                         .spawn()?;
                 }
+            }
+            "git-bash" => {
+                Command::new(&bin)
+                    .arg(format!("--cd={dir_str}"))
+                    .spawn()?;
+            }
+            "github-desktop" => {
+                spawn_detached(
+                    &bin,
+                    &["--open-repo".to_string(), dir_str],
+                    Some(workspace_dir),
+                )?;
             }
             _ => {
                 spawn_detached(&bin, &[dir_str], Some(workspace_dir))?;
@@ -510,6 +834,31 @@ pub fn open_in_git_or_terminal(
     Ok(id)
 }
 
+/// Open an external `https://` or `http://` URL in the user's default system browser.
+pub fn open_external_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(CoreError::Other(format!(
+            "Refusing to open non-HTTP(S) URL: {trimmed}"
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(trimmed).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(trimmed).spawn()?;
+    }
+    Ok(())
+}
+
 fn spawn_detached(bin: &Path, args: &[String], cwd: Option<&Path>) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -517,19 +866,27 @@ fn spawn_detached(bin: &Path, args: &[String], cwd: Option<&Path>) -> Result<()>
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-        let mut cmd = if is_batch {
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(bin);
-            c
+        if is_batch {
+            // Quote batch file + each argument inside outer quotes for `cmd.exe /C "<bin> <args>"`
+            let mut cmdline = format!("\"{}\"", bin.display());
+            for a in args {
+                cmdline.push_str(&format!(" \"{}\"", a.replace('"', "\\\"")));
+            }
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmdline}\""));
+            if let Some(d) = cwd {
+                cmd.current_dir(d);
+            }
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()?;
         } else {
-            Command::new(bin)
-        };
-        cmd.args(args);
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
+            let mut cmd = Command::new(bin);
+            cmd.args(args);
+            if let Some(d) = cwd {
+                cmd.current_dir(d);
+            }
+            cmd.spawn()?;
         }
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -546,10 +903,13 @@ fn spawn_detached(bin: &Path, args: &[String], cwd: Option<&Path>) -> Result<()>
 fn open_with_os_default(target: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &target.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+        if target.is_dir() {
+            Command::new("explorer.exe").arg(target).spawn()?;
+        } else {
+            Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &target.to_string_lossy()])
+                .spawn()?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -582,9 +942,20 @@ mod tests {
             vec!["C:/packs/test/kubejs/server_scripts/main.js:10:2"]
         );
         assert_eq!(
+            build_editor_args("sublime", p, Some(7), None),
+            vec!["C:/packs/test/kubejs/server_scripts/main.js:7"]
+        );
+        assert_eq!(
             build_editor_args("notepadpp", p, Some(99), Some(4)),
             vec!["-n99", "-c4", "C:/packs/test/kubejs/server_scripts/main.js"]
         );
+    }
+
+    #[test]
+    fn rejects_non_http_external_urls() {
+        assert!(open_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_external_url("javascript:alert(1)").is_err());
+        assert!(open_external_url("").is_err());
     }
 
     #[test]

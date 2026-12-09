@@ -20,7 +20,8 @@ use crate::sync::{
     update_all_mods,
 };
 use crate::tweaker::{
-    scan_tweaker_workbench, tweak_ban_item, tweak_disable_placed_feature, tweak_modify_loot_table,
+    scan_tweaker_workbench_with_base, tweak_ban_item, tweak_disable_placed_feature,
+    tweak_modify_loot_table,
     tweak_override_tag, tweak_remove_recipe, tweak_unify_damage_types, tweak_unify_material,
 };
 use serde_json::{json, Value};
@@ -528,7 +529,7 @@ fn handle_tweaker_run(workspace_dir: &Path, args: &Value) -> String {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("scan");
     let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
     match action {
-        "scan" => match scan_tweaker_workbench(workspace_dir) {
+        "scan" => match scan_tweaker_workbench_with_base(workspace_dir) {
             Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
             Err(e) => format!("Tweaker scan failed: {e}"),
         },

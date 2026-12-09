@@ -178,9 +178,10 @@ export function ModsPage({
   async function handleAddMod(
     modId: string,
     platform: string = "modrinth",
-    versionPin: string | null = null
+    versionPin: string | null = null,
+    modName: string | null = null
   ) {
-    onBusy(`Installing ${modId}…`);
+    onBusy(`Installing ${modName ?? modId}…`);
     try {
       const res = await invoke<{ added: { name: string }[] }>("add_mod_cmd", {
         opts: {
@@ -189,6 +190,7 @@ export function ModsPage({
           side: defaultSide,
           platform,
           version_pin: versionPin,
+          mod_name: modName,
         },
       });
       await onRefreshWorkspace();
@@ -599,11 +601,22 @@ export function ModsPage({
         {
           id: "install",
           label: `Install ${p.name}`,
-          onClick: () =>
+        onClick: () =>
             contentType === "mod"
-              ? void handleAddMod(p.slug || p.id, p.platform)
+              ? void handleAddMod(p.id || p.slug, p.platform, null, p.name)
               : void handleInstallAsset(p.slug || p.id),
         },
+        ...(p.url
+          ? [
+              {
+                id: "open-browser",
+                label: "Open Project Page in Browser",
+                onClick: () => {
+                  void invoke("open_external_url_cmd", { url: p.url });
+                },
+              },
+            ]
+          : []),
         ...(contentType === "mod"
           ? [
               {
@@ -1107,7 +1120,11 @@ export function ModsPage({
                           {p.platform}
                         </span>
                         <span className="text-[11px] text-[var(--faint)]">
-                          {formatDownloads(p.downloads)} downloads
+                          {p.downloads > 0
+                            ? `${formatDownloads(p.downloads)} downloads`
+                            : p.platform === "curseforge"
+                              ? "via packwiz"
+                              : `${formatDownloads(p.downloads)} downloads`}
                         </span>
                       </div>
                       <p className="text-[11px] text-[var(--muted)] line-clamp-2 mt-0.5">
@@ -1148,7 +1165,7 @@ export function ModsPage({
                       type="button"
                       onClick={() =>
                         contentType === "mod"
-                          ? void handleAddMod(p.slug || p.id, p.platform)
+                          ? void handleAddMod(p.id || p.slug, p.platform, null, p.name)
                           : void handleInstallAsset(p.slug || p.id)
                       }
                       className="px-3 py-1.5 rounded bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-ink)] font-semibold inline-flex items-center gap-1"
@@ -1241,7 +1258,14 @@ export function ModsPage({
           setDetailsSlug(null);
         }}
         onInstallVersion={(slug, pin) =>
-          void handleAddMod(slug, detailsProject?.platform ?? "modrinth", pin)
+          void handleAddMod(
+            detailsProject?.platform === "curseforge"
+              ? detailsProject.id || slug
+              : slug,
+            detailsProject?.platform ?? "modrinth",
+            pin,
+            detailsProject?.name ?? null
+          )
         }
       />
 

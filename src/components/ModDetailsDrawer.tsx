@@ -95,15 +95,16 @@ export function ModDetailsDrawer({
                 <span className="px-1.5 py-0.5 rounded bg-[var(--surface-2)] uppercase text-[10px]">
                   {project.platform}
                 </span>
-                <a
-                  href={project.url}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => {
+                    void invoke("open_external_url_cmd", { url: project.url });
+                  }}
                   className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
                 >
                   <span>Project Page</span>
                   <ExternalLink className="w-3 h-3" />
-                </a>
+                </button>
               </div>
             </div>
           </div>

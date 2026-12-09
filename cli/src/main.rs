@@ -22,7 +22,7 @@ use modpack_core::sync::{
     add_curseforge_mod, add_modrinth_mod, prune_orphan_mods, remove_mod, sync_mods_dir, toggle_mod,
     update_all_mods,
 };
-use modpack_core::tweaker::{scan_tweaker_workbench, tweak_unify_material};
+use modpack_core::tweaker::{scan_tweaker_workbench_with_base, tweak_unify_material};
 use modpack_core::workspace::detect_launcher_instances;
 use std::path::{Path, PathBuf};
 
@@ -461,7 +461,7 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
         },
         Commands::Tweak { action } => match action {
             TweakAction::Scan => {
-                let r = scan_tweaker_workbench(dir)?;
+                let r = scan_tweaker_workbench_with_base(dir)?;
                 println!(
                     "JAR Index ({} jars, {} cache hits, {} overrides, MC {} / {}):",
                     r.scanned_jars,
@@ -500,7 +500,7 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
                 println!("Wrote unification patch -> {}", p.relative_path);
             }
             TweakAction::Worldgen => {
-                let r = scan_tweaker_workbench(dir)?;
+                let r = scan_tweaker_workbench_with_base(dir)?;
                 for s in &r.worldgen.structure_sets {
                     if s.duplicate_salt || s.crowded_warning {
                         println!(
@@ -515,7 +515,7 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
                 }
             }
             TweakAction::Loot { item_id } => {
-                let r = scan_tweaker_workbench(dir)?;
+                let r = scan_tweaker_workbench_with_base(dir)?;
                 let needle = item_id.to_ascii_lowercase();
                 for t in &r.loot_tables {
                     for d in &t.drops {
@@ -529,7 +529,7 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
                 }
             }
             TweakAction::Rpg => {
-                let r = scan_tweaker_workbench(dir)?;
+                let r = scan_tweaker_workbench_with_base(dir)?;
                 println!(
                     "RPG Audit: {} gear ({} outliers), {} overlapping damage families",
                     r.rpg.gear.len(),

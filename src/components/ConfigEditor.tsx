@@ -188,7 +188,7 @@ export function ConfigEditor({
   }, [filteredEntries]);
 
   return (
-    <div className="h-full flex min-h-0 -m-6">
+    <div className="h-full w-full flex-1 flex min-h-0 overflow-hidden">
       {/* Left: Config File List */}
       <aside className="w-64 shrink-0 border-r border-[var(--border)] bg-[var(--bg-well)] flex flex-col min-h-0">
         <div className="p-3 border-b border-[var(--border)] space-y-2">
