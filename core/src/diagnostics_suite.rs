@@ -309,12 +309,71 @@ pub fn run_diagnostic_suites(
 // Suite A: Static Pre-Flight Linter (Sub-Second, No JVM Required)
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MCreatorBadge {
+    pub jar_name: String,
+    pub mod_id: String,
+    pub risk: String, // "low" | "medium" | "high"
+    pub signals: Vec<String>,
+}
+
 struct JarModMeta {
     jar_name: String,
     mod_ids: Vec<String>,
     required_deps: Vec<String>,
     client_only: bool,
     has_client_mixin_ref: bool,
+    is_mcreator: bool,
+    mcreator_risk: Option<String>,
+    mcreator_signals: Vec<String>,
+}
+
+/// Scan `mods/*.jar` and return MCreator badges keyed by mod slug (from lockfile) and mod ID.
+pub fn scan_mcreator_mods(workspace_dir: &Path) -> HashMap<String, MCreatorBadge> {
+    let mut map = HashMap::new();
+    let manifest = PackManifest::load(workspace_dir).ok();
+    let lock = manifest
+        .as_ref()
+        .and_then(|m| PackLock::load_or_empty(workspace_dir, &m.mc_version, m.loader).ok());
+    let slug_by_filename: HashMap<String, String> = lock
+        .as_ref()
+        .map(|l| {
+            l.locked_mods
+                .iter()
+                .map(|m| (m.filename.clone(), m.slug.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mods_dir = workspace_dir.join("mods");
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !p.is_file() || !name.ends_with(".jar") {
+                continue;
+            }
+            let meta = parse_jar_lint_meta(&p, &name);
+            if meta.is_mcreator {
+                let primary_id = meta
+                    .mod_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| name.trim_end_matches(".jar").to_string());
+                let badge = MCreatorBadge {
+                    jar_name: name.clone(),
+                    mod_id: primary_id.clone(),
+                    risk: meta.mcreator_risk.unwrap_or_else(|| "low".to_string()),
+                    signals: meta.mcreator_signals,
+                };
+                map.insert(primary_id, badge.clone());
+                if let Some(slug) = slug_by_filename.get(&name) {
+                    map.insert(slug.clone(), badge);
+                }
+            }
+        }
+    }
+    map
 }
 
 fn run_suite_a_lint(workspace_dir: &Path, out: &mut Vec<SuiteIssue>) {
@@ -500,6 +559,41 @@ fn run_suite_a_lint(workspace_dir: &Path, out: &mut Vec<SuiteIssue>) {
                 });
             }
         }
+
+        if jar.is_mcreator && jar.mcreator_risk.as_deref() == Some("high") {
+            let slug = side_by_filename
+                .get(&jar.jar_name)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_else(|| primary_id.clone());
+            out.push(SuiteIssue {
+                severity: "warning".to_string(),
+                suite: "lint".to_string(),
+                culprit_mod: Some(slug.clone()),
+                file_path: Some(format!("mods/{}", jar.jar_name)),
+                line: None,
+                message: format!(
+                    "High-risk MCreator mod `{slug}` ({}) contains worldgen/entity/block-entity code ({}).",
+                    jar.jar_name,
+                    jar.mcreator_signals.join(", ")
+                ),
+                suggested_fix: Some(
+                    "Audit server tick performance & chunk generation stability with Suite C stress test before shipping."
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    // 1b. Version-aware Performance Mod Advisor & JVM/GC sanity checks
+    if let Some(m) = &manifest {
+        let mut all_ids: HashSet<String> = installed_ids.iter().map(|s| (*s).to_string()).collect();
+        for entry in &m.mods {
+            if entry.enabled {
+                all_ids.insert(entry.slug.to_ascii_lowercase());
+            }
+        }
+        let jvm_text = read_workspace_jvm_args(workspace_dir);
+        advise_performance_mods(m, &all_ids, jvm_text.as_deref(), out);
     }
 
     // 2. Validate JSON / JSON5 / TOML / SNBT syntax across config/, defaultconfigs/, kubejs/, datapacks/
@@ -542,6 +636,9 @@ fn parse_jar_lint_meta(jar_path: &Path, jar_name: &str) -> JarModMeta {
         required_deps: Vec::new(),
         client_only: false,
         has_client_mixin_ref: false,
+        is_mcreator: false,
+        mcreator_risk: None,
+        mcreator_signals: Vec::new(),
     };
     let Ok(file) = fs::File::open(jar_path) else {
         return meta;
@@ -549,11 +646,15 @@ fn parse_jar_lint_meta(jar_path: &Path, jar_name: &str) -> JarModMeta {
     let Ok(mut zip) = ZipArchive::new(file) else {
         return meta;
     };
+    let mut meta_mentions_mcreator = false;
 
     // Fabric / Quilt
     if let Ok(mut entry) = zip.by_name("fabric.mod.json") {
         let mut raw = String::new();
         if entry.read_to_string(&mut raw).is_ok() {
+            if raw.to_ascii_lowercase().contains("mcreator") {
+                meta_mentions_mcreator = true;
+            }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
                     meta.mod_ids.push(id.to_ascii_lowercase());
@@ -578,6 +679,9 @@ fn parse_jar_lint_meta(jar_path: &Path, jar_name: &str) -> JarModMeta {
         if let Ok(mut entry) = zip.by_name(toml_name) {
             let mut raw = String::new();
             if entry.read_to_string(&mut raw).is_ok() {
+                if raw.to_ascii_lowercase().contains("mcreator") {
+                    meta_mentions_mcreator = true;
+                }
                 if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
                     if val
                         .get("clientSideOnly")
@@ -631,12 +735,32 @@ fn parse_jar_lint_meta(jar_path: &Path, jar_name: &str) -> JarModMeta {
         }
     }
 
-    // Check mixin configs for client-only mixin declarations without server mixins
+    // Check mixin configs and MCreator signals across ZIP entries
+    let mut has_mcreator_pkg = false;
+    let mut has_worldgen = false;
+    let mut has_entity_or_be = false;
+    let mut has_procedures = false;
     for i in 0..zip.len() {
         let Ok(mut entry) = zip.by_index(i) else {
             continue;
         };
         let n = entry.name().to_ascii_lowercase();
+        if n.starts_with("net/mcreator/") || n.contains("mcreator") {
+            has_mcreator_pkg = true;
+        }
+        if n.starts_with("data/") && n.contains("/worldgen/") {
+            has_worldgen = true;
+        }
+        if n.ends_with(".class")
+            && (n.contains("/entity/")
+                || n.contains("/block_entity/")
+                || n.contains("/blockentity/"))
+        {
+            has_entity_or_be = true;
+        }
+        if n.contains("/procedures/") || n.contains("/network/") {
+            has_procedures = true;
+        }
         if n.ends_with(".mixins.json") || n.ends_with("mixins.json") {
             let mut raw = String::new();
             if entry.read_to_string(&mut raw).is_ok() {
@@ -664,7 +788,222 @@ fn parse_jar_lint_meta(jar_path: &Path, jar_name: &str) -> JarModMeta {
         }
     }
 
+    if has_mcreator_pkg || meta_mentions_mcreator {
+        meta.is_mcreator = true;
+        if has_mcreator_pkg {
+            meta.mcreator_signals.push("net/mcreator".to_string());
+        }
+        if meta_mentions_mcreator {
+            meta.mcreator_signals.push("metadata".to_string());
+        }
+        if has_worldgen {
+            meta.mcreator_signals.push("worldgen".to_string());
+        }
+        if has_entity_or_be {
+            meta.mcreator_signals.push("entity/block_entity".to_string());
+        }
+        meta.mcreator_risk = Some(if has_worldgen || has_entity_or_be {
+            "high".to_string()
+        } else if has_procedures {
+            "medium".to_string()
+        } else {
+            "low".to_string()
+        });
+    }
+
     meta
+}
+
+fn parse_mc_semver(mc: &str) -> (u32, u32, u32) {
+    let mut parts = mc
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok());
+    (
+        parts.next().unwrap_or(1),
+        parts.next().unwrap_or(20),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn read_workspace_jvm_args(workspace_dir: &Path) -> Option<String> {
+    for candidate in ["user_jvm_args.txt", "jvm_args.txt", "start.bat", "start.sh"] {
+        let p = workspace_dir.join(candidate);
+        if let Ok(raw) = fs::read_to_string(p) {
+            if raw.contains("-Xmx") || raw.contains("-Xms") || raw.contains("-XX:") {
+                return Some(raw);
+            }
+        }
+    }
+    None
+}
+
+fn parse_mem_mb(flag: &str) -> Option<u64> {
+    let body = flag
+        .strip_prefix("-Xmx")
+        .or_else(|| flag.strip_prefix("-Xms"))?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.chars().last()?;
+    let (num_str, mult) = match last.to_ascii_uppercase() {
+        'G' => (&trimmed[..trimmed.len() - 1], 1024u64),
+        'M' => (&trimmed[..trimmed.len() - 1], 1u64),
+        'K' => return trimmed[..trimmed.len() - 1].parse::<u64>().ok().map(|k| k / 1024),
+        _ => (trimmed, 1u64),
+    };
+    num_str.parse::<u64>().ok().map(|n| n * mult)
+}
+
+/// Version-aware Performance Mod Advisor & JVM/GC sanity rules.
+pub fn advise_performance_mods(
+    manifest: &PackManifest,
+    installed_ids: &HashSet<String>,
+    jvm_args: Option<&str>,
+    out: &mut Vec<SuiteIssue>,
+) {
+    let mc = parse_mc_semver(&manifest.mc_version);
+    let has = |candidates: &[&str]| {
+        candidates
+            .iter()
+            .any(|c| installed_ids.contains(&c.to_ascii_lowercase()))
+    };
+
+    // 1. Redundant / obsolete optimization mods
+    if mc >= (1, 20, 0) && has(&["starlight"]) {
+        out.push(SuiteIssue {
+            severity: "warning".to_string(),
+            suite: "lint".to_string(),
+            culprit_mod: Some("starlight".to_string()),
+            file_path: Some("pack.toml".to_string()),
+            line: None,
+            message: format!(
+                "Starlight is redundant on Minecraft {} (vanilla rewrote the lighting engine in 1.20).",
+                manifest.mc_version
+            ),
+            suggested_fix: Some("Remove Starlight to reduce mod conflicts and startup overhead.".to_string()),
+        });
+    }
+    if mc >= (1, 19, 4) && has(&["lazydfu"]) {
+        out.push(SuiteIssue {
+            severity: "warning".to_string(),
+            suite: "lint".to_string(),
+            culprit_mod: Some("lazydfu".to_string()),
+            file_path: Some("pack.toml".to_string()),
+            line: None,
+            message: format!(
+                "LazyDFU is obsolete on Minecraft {} (DFU initialization became lazy in vanilla 1.19.4).",
+                manifest.mc_version
+            ),
+            suggested_fix: Some("Remove LazyDFU from this pack.".to_string()),
+        });
+    }
+
+    // 2. Conflicting performance mod pairs
+    let conflict_pairs: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["sodium"],
+            &["optifine", "optifabric"],
+            "Sodium and OptiFine/OptiFabric are mutually incompatible renderers.",
+        ),
+        (
+            &["embeddium"],
+            &["rubidium", "optifine"],
+            "Embeddium conflicts with Rubidium / OptiFine — keep Embeddium only.",
+        ),
+        (
+            &["lithium"],
+            &["canary", "radium"],
+            "Lithium and Canary/Radium implement overlapping server tick mixins and conflict.",
+        ),
+    ];
+    for (a, b, msg) in conflict_pairs {
+        if has(a) && has(b) {
+            out.push(SuiteIssue {
+                severity: "error".to_string(),
+                suite: "lint".to_string(),
+                culprit_mod: Some(b[0].to_string()),
+                file_path: Some("pack.toml".to_string()),
+                line: None,
+                message: (*msg).to_string(),
+                suggested_fix: Some(format!("Remove `{}` and keep `{}`.", b[0], a[0])),
+            });
+        }
+    }
+
+    // 3. Missing baseline optimization recommendations for large packs (>100 mods)
+    let mod_count = manifest.mods.len().max(installed_ids.len());
+    if mod_count > 100 && !has(&["ferritecore", "modernfix", "entityculling", "entity-culling"]) {
+        out.push(SuiteIssue {
+            severity: "info".to_string(),
+            suite: "lint".to_string(),
+            culprit_mod: None,
+            file_path: Some("pack.toml".to_string()),
+            line: None,
+            message: format!(
+                "Large modpack ({mod_count} mods) has no baseline memory/tick optimizer installed."
+            ),
+            suggested_fix: Some(
+                "Consider installing FerriteCore, ModernFix, and Entity Culling for lower RAM and faster chunk loading."
+                    .to_string(),
+            ),
+        });
+    }
+
+    // 4. JVM / GC sanity checks
+    if let Some(raw_jvm) = jvm_args {
+        let mut xms_mb: Option<u64> = None;
+        let mut xmx_mb: Option<u64> = None;
+        let mut uses_g1 = false;
+        let mut uses_zgc = false;
+        for token in raw_jvm.split_whitespace() {
+            if token.starts_with("-Xms") {
+                xms_mb = parse_mem_mb(token);
+            } else if token.starts_with("-Xmx") {
+                xmx_mb = parse_mem_mb(token);
+            } else if token.contains("UseG1GC") {
+                uses_g1 = true;
+            } else if token.contains("UseZGC") {
+                uses_zgc = true;
+            }
+        }
+        if let (Some(min_mb), Some(max_mb)) = (xms_mb, xmx_mb) {
+            if min_mb != max_mb {
+                out.push(SuiteIssue {
+                    severity: "warning".to_string(),
+                    suite: "lint".to_string(),
+                    culprit_mod: None,
+                    file_path: Some("user_jvm_args.txt".to_string()),
+                    line: None,
+                    message: format!(
+                        "JVM heap mismatch: -Xms ({min_mb}M) != -Xmx ({max_mb}M) causes heap resize GC stutters."
+                    ),
+                    suggested_fix: Some(format!(
+                        "Set -Xms{max_mb}M -Xmx{max_mb}M so heap size stays fixed."
+                    )),
+                });
+            }
+        }
+        if let Some(max_mb) = xmx_mb {
+            if max_mb > 12 * 1024 && (uses_g1 || !uses_zgc) {
+                out.push(SuiteIssue {
+                    severity: "warning".to_string(),
+                    suite: "lint".to_string(),
+                    culprit_mod: None,
+                    file_path: Some("user_jvm_args.txt".to_string()),
+                    line: None,
+                    message: format!(
+                        "Heap allocation ({max_mb}M > 12 GB) with G1GC risks long stop-the-world pauses."
+                    ),
+                    suggested_fix: Some(
+                        "Switch to Generational ZGC on Java 21 (`-XX:+UseZGC -XX:+ZGenerational`) or keep heap at 8–10 GB."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
 }
 
 fn is_builtin_dep(dep: &str) -> bool {
@@ -1490,5 +1829,68 @@ mod tests {
         assert_eq!(diags.len(), 2);
         assert_eq!(diags[0].severity, Severity::Error);
         assert_eq!(diags[1].severity, Severity::Error);
+    }
+
+    #[test]
+    fn detects_mcreator_risk_and_advises_performance_mods_and_jvm_flags() {
+        let dir = tempdir().unwrap();
+        init_pack(dir.path(), "PerfPack", "1.21.1", ModLoader::Fabric).unwrap();
+        let mods = dir.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+
+        // High-risk MCreator mod (net/mcreator + worldgen)
+        {
+            let f = fs::File::create(mods.join("mcreator_biomes.jar")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("fabric.mod.json", opts).unwrap();
+            z.write_all(br#"{"id":"mcreator_biomes","description":"Made with MCreator"}"#)
+                .unwrap();
+            z.start_file("net/mcreator/biomes/BiomesMod.class", opts)
+                .unwrap();
+            z.write_all(b"class").unwrap();
+            z.start_file("data/mcreator_biomes/worldgen/biome/lava.json", opts)
+                .unwrap();
+            z.write_all(b"{}").unwrap();
+            z.finish().unwrap();
+        }
+        // Low-risk MCreator mod (simple item only)
+        {
+            let f = fs::File::create(mods.join("mcreator_decor.jar")).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            z.start_file("fabric.mod.json", opts).unwrap();
+            z.write_all(br#"{"id":"mcreator_decor"}"#).unwrap();
+            z.start_file("net/mcreator/decor/DecorMod.class", opts)
+                .unwrap();
+            z.write_all(b"class").unwrap();
+            z.finish().unwrap();
+        }
+
+        let badges = scan_mcreator_mods(dir.path());
+        assert_eq!(badges.get("mcreator_biomes").unwrap().risk, "high");
+        assert_eq!(badges.get("mcreator_decor").unwrap().risk, "low");
+
+        // Perf advisor + JVM sanity
+        let manifest = PackManifest::load(dir.path()).unwrap();
+        let mut installed: HashSet<String> = ["starlight", "sodium", "optifine"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for i in 0..105 {
+            installed.insert(format!("dummy_mod_{i}"));
+        }
+        let mut issues = Vec::new();
+        advise_performance_mods(
+            &manifest,
+            &installed,
+            Some("-Xms4G -Xmx16G -XX:+UseG1GC"),
+            &mut issues,
+        );
+        assert!(issues.iter().any(|i| i.message.contains("Starlight is redundant")));
+        assert!(issues.iter().any(|i| i.message.contains("Sodium and OptiFine")));
+        assert!(issues.iter().any(|i| i.message.contains("no baseline memory/tick optimizer")));
+        assert!(issues.iter().any(|i| i.message.contains("JVM heap mismatch")));
+        assert!(issues.iter().any(|i| i.message.contains("Generational ZGC") || i.suggested_fix.as_deref().unwrap_or("").contains("Generational ZGC")));
     }
 }
