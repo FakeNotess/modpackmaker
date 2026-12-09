@@ -1,9 +1,14 @@
 use clap::{Parser, Subcommand};
 use modpack_core::adopt::adopt_workspace;
 use modpack_core::bisect::{bisect_mods, run_auto_bisect_with_oracle, BisectOracle};
+use modpack_core::config_editor::{
+    audit_keybinds, promote_serverconfig_to_default, scan_config_scopes,
+};
 use modpack_core::curseforge::unified_search;
 use modpack_core::diagnostics_suite::{diagnose_workspace, run_diagnostic_suites};
-use modpack_core::export::{export_curseforge_zip, export_mrpack, export_server_pack};
+use modpack_core::export::{
+    export_curseforge_zip, export_mrpack, export_server_pack, lint_publish_compliance,
+};
 use modpack_core::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
 use modpack_core::java::{detect_java_installations, run_server_smoke_test};
 use modpack_core::manifest::{init_pack, PackLock, PackManifest};
@@ -86,11 +91,22 @@ enum Commands {
     /// Export the pack as a side-aware .mrpack or CurseForge .zip archive
     Export {
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         #[arg(long, default_value = "mrpack")]
         format: String,
         #[arg(long, default_value = "both")]
         side: Side,
+        /// Run Pre-Publish License & Modrinth Compliance Linter before exporting
+        #[arg(long)]
+        check_compliance: bool,
+        /// Force export even when blocking compliance errors are found
+        #[arg(long)]
+        force: bool,
+    },
+    /// Config utilities (`sync-scopes` for serverconfig -> defaultconfigs, `audit-keybinds`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Run automated diagnostic suites (`lint`, `scripts`, `stress`, `parity`, `all`) or a headless server smoke test
     Test {
@@ -140,6 +156,17 @@ enum Commands {
     Rollback { snapshot_id: String },
     /// Check workspace health and list detected launcher instances
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Scan saves/*/serverconfig against defaultconfigs/ and optionally promote all
+    SyncScopes {
+        #[arg(long)]
+        promote_all: bool,
+    },
+    /// Run modifier-aware keybind conflict audit on options.txt & defaultoptions
+    AuditKeybinds,
 }
 
 #[derive(Subcommand)]
@@ -293,21 +320,76 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
             output,
             format,
             side,
+            check_compliance,
+            force,
         } => {
+            if check_compliance || output.is_none() {
+                let report = lint_publish_compliance(dir, &format)?;
+                println!(
+                    "Compliance ({}): {} blocking error(s), {} warning(s)",
+                    report.target_format, report.blocking_errors, report.warnings
+                );
+                for issue in &report.issues {
+                    println!(
+                        "  [{}] [{}] {}",
+                        issue.severity.to_uppercase(),
+                        issue.category,
+                        issue.message
+                    );
+                }
+                if report.blocking_errors > 0 && !force {
+                    return Err("Export blocked by compliance errors (pass --force to override)."
+                        .into());
+                }
+                if output.is_none() {
+                    return Ok(());
+                }
+            }
+            let out_path = output.ok_or("Missing --output path")?;
             let outcome = if format.eq_ignore_ascii_case("curseforge")
                 || format.eq_ignore_ascii_case("zip")
             {
-                export_curseforge_zip(dir, &output, side)?
+                export_curseforge_zip(dir, &out_path, side)?
             } else if format.eq_ignore_ascii_case("server") {
-                export_server_pack(dir, &output)?
+                export_server_pack(dir, &out_path)?
             } else {
-                export_mrpack(dir, &output, side)?
+                export_mrpack(dir, &out_path, side)?
             };
             println!(
                 "Exported {} ({} mods, {} override files)",
                 outcome.output_path, outcome.mod_count, outcome.override_files
             );
         }
+        Commands::Config { action } => match action {
+            ConfigAction::SyncScopes { promote_all } => {
+                let entries = scan_config_scopes(dir)?;
+                if entries.is_empty() {
+                    println!("All saves/*/serverconfig files are in sync with defaultconfigs/.");
+                } else {
+                    println!("Found {} out-of-sync serverconfig file(s):", entries.len());
+                    for e in &entries {
+                        println!("  [{}] {} -> {}", e.status, e.source_rel_path, e.target_rel_path);
+                        if promote_all {
+                            let target =
+                                promote_serverconfig_to_default(dir, &e.save_name, &e.filename, false)?;
+                            println!("    Promoted -> {target}");
+                        }
+                    }
+                }
+            }
+            ConfigAction::AuditKeybinds => {
+                let report = audit_keybinds(dir)?;
+                println!(
+                    "Keybind audit: {} active binding(s), {} conflict(s)",
+                    report.total_bindings,
+                    report.conflicts.len()
+                );
+                for c in &report.conflicts {
+                    let names: Vec<&str> = c.bindings.iter().map(|b| b.action_id.as_str()).collect();
+                    println!("  CONFLICT [{}]: {}", c.combo, names.join(", "));
+                }
+            }
+        },
         Commands::Test {
             suite,
             server_jar,

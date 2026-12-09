@@ -72,6 +72,9 @@ function App() {
     curseforge_api_key: "",
     default_side: "both",
     editor_font_size: 12,
+    preferred_editor: "auto",
+    preferred_launcher: "auto",
+    preferred_git_client: "auto",
   });
   const [externalEditors, setExternalEditors] = useState<ExternalEditor[]>([
     { id: "default", label: "Default App" },
@@ -400,16 +403,60 @@ function App() {
     }
   }
 
-  async function handleOpenExternalFile(relativePath: string) {
+  async function handleOpenExternalFile(relativePath: string, line?: number) {
     if (!workspace) return;
     try {
-      await invoke("open_file_in_app", {
+      await invoke("open_in_editor_cmd", {
         path: workspace.path,
         relativePath,
-        editorId: externalEditors[0]?.id ?? "default",
+        editorId: null,
+        line: line ?? null,
+        col: null,
       });
     } catch (err) {
       pushToast("error", `Could not open ${relativePath}: ${err}`);
+    }
+  }
+
+  async function handleOpenWorkspaceInEditor() {
+    if (!workspace) return;
+    try {
+      const used = await invoke<string>("open_in_editor_cmd", {
+        path: workspace.path,
+        relativePath: null,
+        editorId: null,
+        line: null,
+        col: null,
+      });
+      pushToast("info", `Opened workspace in ${used}.`);
+    } catch (err) {
+      pushToast("error", `Open in editor failed: ${err}`);
+    }
+  }
+
+  async function handleOpenInLauncher() {
+    if (!workspace) return;
+    try {
+      const used = await invoke<string>("open_in_launcher_cmd", {
+        path: workspace.path,
+        launcherId: null,
+      });
+      pushToast("info", `Launched ${used}.`);
+    } catch (err) {
+      pushToast("error", `Open in launcher failed: ${err}`);
+    }
+  }
+
+  async function handleOpenGitOrTerminal() {
+    if (!workspace) return;
+    try {
+      const used = await invoke<string>("open_in_git_or_terminal_cmd", {
+        path: workspace.path,
+        clientId: null,
+      });
+      pushToast("info", `Opened workspace in ${used}.`);
+    } catch (err) {
+      pushToast("error", `Open Git/Terminal failed: ${err}`);
     }
   }
 
@@ -549,9 +596,18 @@ function App() {
           <WorkspaceHeader
             workspace={workspace}
             activePage={activePage}
+            editorLabel={
+              externalEditors.find((e) => e.id === settings.preferred_editor)
+                ?.label ??
+              externalEditors.find((e) => e.id !== "default")?.label ??
+              "Editor"
+            }
             onChangePage={setActivePage}
             onSwitchPack={() => setWorkspace(null)}
+            onOpenInEditor={() => void handleOpenWorkspaceInEditor()}
+            onOpenInLauncher={() => void handleOpenInLauncher()}
             onOpenFolder={() => void handleRevealInExplorer(workspace.path)}
+            onOpenGitOrTerminal={() => void handleOpenGitOrTerminal()}
             onQuickSnapshot={() => void handleQuickSnapshot()}
             onGitInit={() => void handleGitInit()}
             onOpenPalette={() => setPaletteOpen(true)}
@@ -603,7 +659,9 @@ function App() {
                   setSettingsOpen(true);
                 }}
                 onDisableMod={handleDisableMod}
-                onOpenExternalFile={(rel) => void handleOpenExternalFile(rel)}
+                onOpenExternalFile={(rel, line) =>
+                  void handleOpenExternalFile(rel, line)
+                }
                 onNotify={pushToast}
               />
             )}

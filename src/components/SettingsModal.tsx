@@ -17,11 +17,15 @@ import {
   StudioFinish,
   useUiPreferencesStore,
 } from "../store/useUiPreferencesStore";
+import type { DetectedExternalApps } from "../types";
 
 export interface AppSettings {
   curseforge_api_key: string;
   default_side: "client" | "server" | "both";
   editor_font_size: number;
+  preferred_editor?: string;
+  preferred_launcher?: string;
+  preferred_git_client?: string;
 }
 
 export interface JavaRuntimeInfo {
@@ -159,12 +163,16 @@ export function SettingsModal({
   const [downloadingJava, setDownloadingJava] = useState<number | null>(null);
   const [storage, setStorage] = useState<StorageBreakdown | null>(null);
   const [purgingScope, setPurgingScope] = useState<string | null>(null);
+  const [detectedApps, setDetectedApps] = useState<DetectedExternalApps | null>(null);
   const { studioFinish, setStudioFinish } = useUiPreferencesStore();
 
   useEffect(() => {
     if (open) {
       setDraft(settings);
       setTab(initialTab);
+      invoke<DetectedExternalApps>("detect_external_apps_cmd")
+        .then(setDetectedApps)
+        .catch(() => {});
     }
   }, [open, settings, initialTab]);
 
@@ -442,6 +450,72 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            {/* 3rd-Party App Handoff Preferences */}
+            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3.5 space-y-2.5">
+              <div className="font-semibold text-[var(--ink-2)]">
+                3rd-Party App Handoff
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Code Editor</span>
+                  <select
+                    value={draft.preferred_editor ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({ ...draft, preferred_editor: e.target.value })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.editors ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Launcher</span>
+                  <select
+                    value={draft.preferred_launcher ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({ ...draft, preferred_launcher: e.target.value })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.launchers ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Git / Terminal</span>
+                  <select
+                    value={draft.preferred_git_client ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        preferred_git_client: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.git_terminals ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
             </div>
 

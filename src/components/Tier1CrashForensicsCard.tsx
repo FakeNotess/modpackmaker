@@ -47,7 +47,7 @@ interface Tier1ForensicsReport {
 interface Tier1CrashForensicsCardProps {
   workspacePath: string;
   onDisableMod?: (modSlug: string) => void;
-  onOpenFileInIde?: (relativePath: string) => void;
+  onOpenFileInIde?: (relativePath: string, line?: number) => void;
   onNotify: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -306,7 +306,12 @@ export function Tier1CrashForensicsCard({
                 {report.implicated_file && onOpenFileInIde && (
                   <button
                     type="button"
-                    onClick={() => onOpenFileInIde(report.implicated_file!)}
+                    onClick={() =>
+                      onOpenFileInIde(
+                        report.implicated_file!,
+                        report.implicated_line ?? undefined
+                      )
+                    }
                     className="px-2.5 py-1.5 rounded-[3px] border border-[var(--border-strong)] bg-[var(--surface)] text-xs text-[var(--ink)] hover:border-[var(--accent)] inline-flex items-center gap-1.5"
                   >
                     <FileCode2 className="w-3.5 h-3.5 text-[var(--accent)]" />

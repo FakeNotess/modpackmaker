@@ -23,6 +23,7 @@ import {
   formatDownloads,
   type ContentType,
   type InstanceAssetInfo,
+  type MCreatorBadge,
   type ModStatusFilter,
   type ModUpdateItem,
   type PackModEntry,
@@ -78,6 +79,9 @@ export function ModsPage({
   // Installed resourcepacks & shaderpacks
   const [resourcePacks, setResourcePacks] = useState<InstanceAssetInfo[]>([]);
   const [shaderPacks, setShaderPacks] = useState<InstanceAssetInfo[]>([]);
+  const [mcreatorBadges, setMcreatorBadges] = useState<
+    Record<string, MCreatorBadge>
+  >({});
 
   const [menu, setMenu] = useState<ContextMenuState | null>(null);
 
@@ -85,7 +89,12 @@ export function ModsPage({
     setSelectedIds([]);
     setSearchResults([]);
     setUpdatePreview(null);
-  }, [workspace.path]);
+    invoke<Record<string, MCreatorBadge>>("scan_mcreator_mods_cmd", {
+      path: workspace.path,
+    })
+      .then(setMcreatorBadges)
+      .catch(() => setMcreatorBadges({}));
+  }, [workspace.path, manifest.mods.length]);
 
   async function refreshAssets() {
     try {
@@ -822,6 +831,7 @@ export function ModsPage({
             <div className="space-y-1.5">
               {filteredMods.map((m) => {
                 const lm = lockBySlug.get(m.slug);
+                const mcBadge = mcreatorBadges[m.slug];
                 const checked = selectedIds.includes(m.slug);
                 const depCount = lockedMods.filter((x) =>
                   x.required_by.includes(m.slug)
@@ -870,6 +880,18 @@ export function ModsPage({
                             {m.version_pin && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[10px]">
                                 pinned
+                              </span>
+                            )}
+                            {mcBadge && (
+                              <span
+                                title={`MCreator mod (${mcBadge.risk} risk: ${mcBadge.signals.join(", ")})`}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                  mcBadge.risk === "high"
+                                    ? "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                                    : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                }`}
+                              >
+                                MCreator{mcBadge.risk === "high" ? " • high" : ""}
                               </span>
                             )}
                             {(depCount > 0 || reqByCount > 0) && (

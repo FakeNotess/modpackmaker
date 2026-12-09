@@ -1,9 +1,13 @@
 use crate::balance::{run_auto_headless_gear_dump, scan_balance_audit};
 use crate::bisect::{run_auto_bisect, ModDependencyDag};
-use crate::config_editor::{list_config_files, parse_config_file, patch_config_key, ConfigValue};
+use crate::config_editor::{
+    audit_keybinds, list_config_files, parse_config_file, patch_config_key,
+    promote_serverconfig_to_default, scan_config_scopes, ConfigValue,
+};
 use crate::curseforge::unified_search;
 use crate::diagnostics_suite::{diagnose_workspace, run_diagnostic_suites};
 use crate::error::Result;
+use crate::export::lint_publish_compliance;
 use crate::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
 use crate::java::run_auto_smoke_test;
 use crate::manifest::{PackLock, PackManifest};
@@ -120,16 +124,31 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "config_patch",
-            "description": "List configs, read parsed typed keys, or patch a typed key in TOML/JSON/JSON5/Properties files with automatic pre-edit snapshot creation.",
+            "description": "List configs, read parsed typed keys, patch a typed key, scan/promote serverconfig scopes, or audit keybind conflicts (auto-snapshots before writes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "read", "patch"] },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "patch", "sync_scopes", "promote_scope", "audit_keybinds"]
+                    },
                     "relative_path": { "type": "string" },
                     "key_path": { "type": "string" },
-                    "value": {}
+                    "value": {},
+                    "save_name": { "type": "string" },
+                    "filename": { "type": "string" }
                 },
                 "required": ["action"]
+            }
+        },
+        {
+            "name": "publish_lint",
+            "description": "Run Pre-Publish License & Modrinth Compliance Linter before exporting (.mrpack, curseforge, server).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_format": { "type": "string", "enum": ["mrpack", "curseforge", "server"] }
+                }
             }
         },
         {
@@ -239,6 +258,16 @@ pub async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> Str
         },
         "mod_manage" => handle_mod_manage(workspace_dir, args).await,
         "config_patch" => handle_config_patch(workspace_dir, args),
+        "publish_lint" => {
+            let target = args
+                .get("target_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mrpack");
+            match lint_publish_compliance(workspace_dir, target) {
+                Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+                Err(e) => format!("Publish lint error: {e}"),
+            }
+        }
         "audit_run" => {
             let headless = args
                 .get("headless")
@@ -463,6 +492,26 @@ fn handle_config_patch(workspace_dir: &Path, args: &Value) -> String {
                 Err(e) => format!("Config patch failed: {e}"),
             }
         }
+        "sync_scopes" => match scan_config_scopes(workspace_dir) {
+            Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_default(),
+            Err(e) => format!("Scope scan error: {e}"),
+        },
+        "promote_scope" => {
+            let Some(save_name) = args.get("save_name").and_then(|v| v.as_str()) else {
+                return "Missing `save_name`.".to_string();
+            };
+            let Some(filename) = args.get("filename").and_then(|v| v.as_str()) else {
+                return "Missing `filename`.".to_string();
+            };
+            match promote_serverconfig_to_default(workspace_dir, save_name, filename, false) {
+                Ok(target) => json!({ "promoted": target }).to_string(),
+                Err(e) => format!("Promote scope error: {e}"),
+            }
+        }
+        "audit_keybinds" => match audit_keybinds(workspace_dir) {
+            Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+            Err(e) => format!("Keybind audit error: {e}"),
+        },
         other => format!("Unknown config_patch action: {other}"),
     }
 }

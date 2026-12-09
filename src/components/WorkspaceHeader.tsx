@@ -1,8 +1,10 @@
 import {
   Camera,
+  Code2,
   Command,
   FlaskConical,
   FolderOpen,
+  Gamepad2,
   GitBranch,
   History,
   Keyboard,
@@ -10,6 +12,7 @@ import {
   Scale,
   Settings,
   SlidersHorizontal,
+  Terminal,
   Upload,
 } from "lucide-react";
 import type { StudioPage, WorkspaceSnapshot } from "../types";
@@ -17,9 +20,13 @@ import type { StudioPage, WorkspaceSnapshot } from "../types";
 interface WorkspaceHeaderProps {
   workspace: WorkspaceSnapshot;
   activePage: StudioPage;
+  editorLabel: string;
   onChangePage: (page: StudioPage) => void;
   onSwitchPack: () => void;
+  onOpenInEditor: () => void;
+  onOpenInLauncher: () => void;
   onOpenFolder: () => void;
+  onOpenGitOrTerminal: () => void;
   onQuickSnapshot: () => void;
   onGitInit: () => void;
   onOpenPalette: () => void;
@@ -43,9 +50,13 @@ const NAV_ITEMS: {
 export function WorkspaceHeader({
   workspace,
   activePage,
+  editorLabel,
   onChangePage,
   onSwitchPack,
+  onOpenInEditor,
+  onOpenInLauncher,
   onOpenFolder,
+  onOpenGitOrTerminal,
   onQuickSnapshot,
   onGitInit,
   onOpenPalette,
@@ -59,9 +70,9 @@ export function WorkspaceHeader({
 
   return (
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] select-none">
-      {/* Top workspace & handoff bar */}
-      <div className="h-11 px-4 flex items-center justify-between gap-3 border-b border-[var(--border)]/60">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Top workspace & 3rd-party handoff bar */}
+      <div className="h-11 px-4 flex items-center justify-between gap-2 border-b border-[var(--border)]/60">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={onSwitchPack}
@@ -74,7 +85,7 @@ export function WorkspaceHeader({
             {manifest?.name ?? workspace.path}
           </span>
           {manifest && (
-            <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-mono shrink-0">
+            <div className="hidden xl:flex items-center gap-1.5 text-[11px] font-mono shrink-0">
               <span className="px-1.5 py-0.5 rounded bg-[var(--bg-well)] border border-[var(--border)] text-[var(--accent)]">
                 MC {manifest.mc_version}
               </span>
@@ -88,8 +99,28 @@ export function WorkspaceHeader({
           )}
         </div>
 
-        {/* Handoff & utility actions */}
+        {/* 1-click 3rd-party handoff & utility actions */}
         <div className="flex items-center gap-1.5 shrink-0 text-xs">
+          <button
+            type="button"
+            onClick={onOpenInEditor}
+            title={`Open pack workspace in ${editorLabel}`}
+            className="px-2 py-1 rounded-[3px] border border-[var(--accent-line)] bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] text-[var(--accent)] font-medium inline-flex items-center gap-1.5 transition-colors"
+          >
+            <Code2 className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Open in {editorLabel}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenInLauncher}
+            title="Open in Minecraft Launcher (Prism / Modrinth / CurseForge)"
+            className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
+          >
+            <Gamepad2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span className="hidden lg:inline">Launcher</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenFolder}
@@ -97,34 +128,36 @@ export function WorkspaceHeader({
             className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
           >
             <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
-            <span className="hidden md:inline">Open Folder</span>
+            <span className="hidden lg:inline">Folder</span>
           </button>
 
-          {!workspace.is_git_repo ? (
+          <button
+            type="button"
+            onClick={onOpenGitOrTerminal}
+            title="Open workspace in Git Client or Terminal"
+            className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
+          >
+            <Terminal className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span className="hidden xl:inline">Git / Terminal</span>
+          </button>
+
+          {!workspace.is_git_repo && (
             <button
               type="button"
               onClick={onGitInit}
               title="Initialize Git repository with modpack .gitignore"
-              className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
+              className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1"
             >
               <GitBranch className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span className="hidden lg:inline">Init Git</span>
+              <span className="hidden xl:inline">Init Git</span>
             </button>
-          ) : (
-            <span
-              title="Git repository initialized in this workspace"
-              className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded-[3px] border border-[var(--border)]/70 bg-[var(--bg-well)] text-[11px] text-[var(--muted)]"
-            >
-              <GitBranch className="w-3 h-3 text-emerald-400" />
-              <span>Git</span>
-            </span>
           )}
 
           <button
             type="button"
             onClick={onQuickSnapshot}
             title="Create quick backup snapshot"
-            className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1.5"
+            className="px-2 py-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[var(--ink-2)] inline-flex items-center gap-1"
           >
             <Camera className="w-3.5 h-3.5 text-[var(--accent)]" />
             <span className="hidden md:inline">Snapshot</span>

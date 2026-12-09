@@ -9,16 +9,22 @@ use modpack_core::bisect::{
 };
 use modpack_core::cache_db::{CacheIndex, CacheStats};
 use modpack_core::config_editor::{
-    list_config_files, parse_config_file, save_config_entries, ConfigEntry, ConfigFileInfo,
-    ParsedConfig,
+    audit_keybinds, export_default_keybinds_patch, list_config_files, parse_config_file,
+    promote_serverconfig_to_default, save_config_entries, scan_config_scopes, ConfigEntry,
+    ConfigFileInfo, ConfigScopeEntry, KeybindAuditReport, ParsedConfig,
 };
 use modpack_core::curseforge::unified_search;
 use modpack_core::diagnostics_suite::{
-    diagnose_workspace, run_diagnostic_suites, DiagnosticItem, SuiteRunReport,
+    diagnose_workspace, run_diagnostic_suites, scan_mcreator_mods, DiagnosticItem, MCreatorBadge,
+    SuiteRunReport,
 };
 use modpack_core::export::{
     export_curseforge_zip, export_mrpack, export_server_pack, generate_changelog_markdown,
-    generate_modlist_markdown, ExportOutcome,
+    generate_modlist_markdown, lint_publish_compliance, ExportOutcome, PublishComplianceReport,
+};
+use modpack_core::external_apps::{
+    detect_external_apps, open_in_editor, open_in_git_or_terminal, open_in_launcher,
+    DetectedExternalApps,
 };
 use modpack_core::forensics::{
     analyze_log_text_tier1, analyze_log_tier1, Tier1ForensicsReport,
@@ -908,78 +914,82 @@ fn save_config_entries_cmd(
     save_config_entries(&PathBuf::from(path), &relative_path, &entries).map_err(|e| e.to_string())
 }
 
-fn find_editor_binary(editor_id: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
-        let pf = std::env::var("ProgramFiles").ok().map(PathBuf::from);
-        let pf86 = std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from);
-
-        match editor_id {
-            "notepad" => Some(PathBuf::from("notepad.exe")),
-            "vscode" => {
-                if let Some(l) = &local {
-                    let p = l.join("Programs").join("Microsoft VS Code").join("Code.exe");
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-                if let Some(p) = &pf {
-                    let c = p.join("Microsoft VS Code").join("Code.exe");
-                    if c.is_file() {
-                        return Some(c);
-                    }
-                }
-                None
-            }
-            "notepadpp" => {
-                for base in [pf, pf86].into_iter().flatten() {
-                    let c = base.join("Notepad++").join("notepad++.exe");
-                    if c.is_file() {
-                        return Some(c);
-                    }
-                }
-                None
-            }
-            "cursor" => local
-                .map(|l| l.join("Programs").join("cursor").join("Cursor.exe"))
-                .filter(|p| p.is_file()),
-            "sublime" => pf
-                .map(|p| p.join("Sublime Text").join("sublime_text.exe"))
-                .filter(|p| p.is_file()),
-            _ => None,
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = editor_id;
-        None
-    }
+#[tauri::command]
+fn detect_external_apps_cmd() -> DetectedExternalApps {
+    detect_external_apps()
 }
 
 #[tauri::command]
 fn list_external_editors() -> Vec<ExternalEditor> {
-    let mut editors = vec![ExternalEditor {
-        id: "default".to_string(),
-        label: "Default App".to_string(),
-    }];
+    detect_external_apps()
+        .editors
+        .into_iter()
+        .filter(|e| e.available)
+        .map(|e| ExternalEditor {
+            id: e.id,
+            label: e.label,
+        })
+        .collect()
+}
 
-    for (id, label) in [
-        ("notepad", "Notepad"),
-        ("notepadpp", "Notepad++"),
-        ("vscode", "VS Code"),
-        ("cursor", "Cursor"),
-        ("sublime", "Sublime Text"),
-    ] {
-        if find_editor_binary(id).is_some() {
-            editors.push(ExternalEditor {
-                id: id.to_string(),
-                label: label.to_string(),
-            });
+#[tauri::command]
+fn open_in_editor_cmd(
+    path: String,
+    relative_path: Option<String>,
+    editor_id: Option<String>,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> Result<String, String> {
+    let base = PathBuf::from(&path);
+    let target = match relative_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel_str) => {
+            let rel = std::path::Path::new(rel_str);
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!("Invalid relative path: {rel_str}"));
+            }
+            base.join(rel)
         }
-    }
+        None => base,
+    };
+    let pref = editor_id.or_else(|| {
+        let s = AppSettings::load().preferred_editor;
+        if s.is_empty() || s == "auto" {
+            None
+        } else {
+            Some(s)
+        }
+    });
+    open_in_editor(&target, pref.as_deref(), line, col).map_err(|e| e.to_string())
+}
 
-    editors
+#[tauri::command]
+fn open_in_launcher_cmd(path: String, launcher_id: Option<String>) -> Result<String, String> {
+    let pref = launcher_id.or_else(|| {
+        let s = AppSettings::load().preferred_launcher;
+        if s.is_empty() || s == "auto" {
+            None
+        } else {
+            Some(s)
+        }
+    });
+    open_in_launcher(&PathBuf::from(path), pref.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_in_git_or_terminal_cmd(path: String, client_id: Option<String>) -> Result<String, String> {
+    let pref = client_id.or_else(|| {
+        let s = AppSettings::load().preferred_git_client;
+        if s.is_empty() || s == "auto" {
+            None
+        } else {
+            Some(s)
+        }
+    });
+    open_in_git_or_terminal(&PathBuf::from(path), pref.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -988,52 +998,64 @@ fn open_file_in_app(
     relative_path: String,
     editor_id: String,
 ) -> Result<(), String> {
-    let rel = std::path::Path::new(&relative_path);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!("Invalid relative path: {relative_path}"));
-    }
-    let full_path = PathBuf::from(&path).join(rel);
-    if !full_path.exists() {
-        return Err(format!("File does not exist: {}", full_path.display()));
-    }
+    open_in_editor_cmd(path, Some(relative_path), Some(editor_id), None, None).map(|_| ())
+}
 
-    if editor_id == "default" {
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &full_path.to_string_lossy()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("open")
-                .arg(&full_path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            std::process::Command::new("xdg-open")
-                .arg(&full_path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-        return Ok(());
-    }
+#[tauri::command]
+fn lint_publish_compliance_cmd(
+    path: String,
+    target_format: String,
+) -> Result<PublishComplianceReport, String> {
+    lint_publish_compliance(&PathBuf::from(path), &target_format).map_err(|e| e.to_string())
+}
 
-    let bin = find_editor_binary(&editor_id)
-        .ok_or_else(|| format!("Editor `{editor_id}` is not installed"))?;
-    std::process::Command::new(bin)
-        .arg(&full_path)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+#[tauri::command]
+async fn scan_mcreator_mods_cmd(
+    path: String,
+) -> Result<std::collections::HashMap<String, MCreatorBadge>, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_mcreator_mods(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn scan_config_scopes_cmd(path: String) -> Result<Vec<ConfigScopeEntry>, String> {
+    scan_config_scopes(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn promote_serverconfig_cmd(
+    path: String,
+    save_name: String,
+    filename: String,
+    skip_snapshot: Option<bool>,
+) -> Result<String, String> {
+    promote_serverconfig_to_default(
+        &PathBuf::from(path),
+        &save_name,
+        &filename,
+        skip_snapshot.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn audit_keybinds_cmd(path: String) -> Result<KeybindAuditReport, String> {
+    audit_keybinds(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_keybinds_patch_cmd(
+    path: String,
+    overrides: Vec<(String, String)>,
+    skip_snapshot: Option<bool>,
+) -> Result<String, String> {
+    export_default_keybinds_patch(
+        &PathBuf::from(path),
+        &overrides,
+        skip_snapshot.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1244,6 +1266,16 @@ pub fn run() {
             list_config_files_cmd,
             parse_config_file_cmd,
             save_config_entries_cmd,
+            scan_config_scopes_cmd,
+            promote_serverconfig_cmd,
+            audit_keybinds_cmd,
+            export_keybinds_patch_cmd,
+            detect_external_apps_cmd,
+            open_in_editor_cmd,
+            open_in_launcher_cmd,
+            open_in_git_or_terminal_cmd,
+            lint_publish_compliance_cmd,
+            scan_mcreator_mods_cmd,
             list_external_editors,
             open_file_in_app,
             list_log_files_cmd,

@@ -83,8 +83,10 @@ export interface PackManifest {
   name: string;
   version: string;
   author: string;
+  description?: string;
   mc_version: string;
   loader: ModLoader;
+  loader_version?: string | null;
   mods: PackModEntry[];
 }
 
@@ -161,6 +163,42 @@ export interface InstanceAssetInfo {
   filename: string;
   enabled: boolean;
   size_bytes: number;
+}
+
+export interface ExternalAppOption {
+  id: string;
+  label: string;
+  available: boolean;
+  binary_path: string | null;
+}
+
+export interface DetectedExternalApps {
+  editors: ExternalAppOption[];
+  launchers: ExternalAppOption[];
+  git_terminals: ExternalAppOption[];
+}
+
+export interface MCreatorBadge {
+  jar_name: string;
+  mod_id: string;
+  risk: "low" | "medium" | "high" | string;
+  signals: string[];
+}
+
+export interface PublishComplianceIssue {
+  severity: "error" | "warning" | "info" | string;
+  category: string;
+  mod_slug: string | null;
+  file_path: string | null;
+  message: string;
+  suggestion: string | null;
+}
+
+export interface PublishComplianceReport {
+  target_format: string;
+  blocking_errors: number;
+  warnings: number;
+  issues: PublishComplianceIssue[];
 }
 
 export function formatDownloads(n: number): string {

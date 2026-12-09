@@ -44,7 +44,7 @@ interface TestingPageProps {
   onSelectedJavaChange: (path: string) => void;
   onManageJava: () => void;
   onDisableMod: (modSlug: string) => Promise<void>;
-  onOpenExternalFile: (relativePath: string) => void;
+  onOpenExternalFile: (relativePath: string, line?: number) => void;
   onNotify: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -203,6 +203,7 @@ export function TestingPage({
             onSelectedJavaChange={onSelectedJavaChange}
             onManageJava={onManageJava}
             onDisableCulpritMod={(slug) => void onDisableMod(slug)}
+            onOpenExternalFile={onOpenExternalFile}
             onNotify={onNotify}
           />
         )}

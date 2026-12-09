@@ -2,15 +2,23 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
+  CheckCircle2,
   FileText,
   Package,
   RefreshCw,
   Save,
   Server,
+  ShieldCheck,
   Upload,
 } from "lucide-react";
 import { MigrationAssistant } from "../components/MigrationAssistant";
-import type { ModLoader, Side, WorkspaceSnapshot } from "../types";
+import type {
+  ModLoader,
+  PublishComplianceReport,
+  Side,
+  WorkspaceSnapshot,
+} from "../types";
 
 interface ExportPageProps {
   workspace: WorkspaceSnapshot;
@@ -32,24 +40,62 @@ export function ExportPage({
   const [name, setName] = useState(manifest.name);
   const [version, setVersion] = useState(manifest.version);
   const [author, setAuthor] = useState(manifest.author);
+  const [description, setDescription] = useState(manifest.description ?? "");
   const [mcVersion, setMcVersion] = useState(manifest.mc_version);
   const [loader, setLoader] = useState<ModLoader>(manifest.loader);
   const [exportSide, setExportSide] = useState<Side>("both");
   const [packwizBusy, setPackwizBusy] = useState(false);
 
+  // Pre-Publish License & Modrinth Compliance Linter
+  const [lintFormat, setLintFormat] = useState<"mrpack" | "curseforge" | "server">(
+    "mrpack"
+  );
+  const [compliance, setCompliance] = useState<PublishComplianceReport | null>(
+    null
+  );
+  const [overrideBlock, setOverrideBlock] = useState(false);
+  const [linting, setLinting] = useState(false);
+
   useEffect(() => {
     setName(manifest.name);
     setVersion(manifest.version);
     setAuthor(manifest.author);
+    setDescription(manifest.description ?? "");
     setMcVersion(manifest.mc_version);
     setLoader(manifest.loader);
   }, [
     manifest.name,
     manifest.version,
     manifest.author,
+    manifest.description,
     manifest.mc_version,
     manifest.loader,
   ]);
+
+  async function runComplianceLint(target: "mrpack" | "curseforge" | "server" = lintFormat) {
+    setLinting(true);
+    try {
+      const report = await invoke<PublishComplianceReport>(
+        "lint_publish_compliance_cmd",
+        {
+          path: workspace.path,
+          targetFormat: target,
+        }
+      );
+      setCompliance(report);
+      return report;
+    } catch (err) {
+      onNotify("error", `Compliance check failed: ${err}`);
+      return null;
+    } finally {
+      setLinting(false);
+    }
+  }
+
+  useEffect(() => {
+    void runComplianceLint(lintFormat);
+    setOverrideBlock(false);
+  }, [workspace.path, lintFormat, manifest.mods.length]);
 
   async function handleSaveManifest() {
     onBusy("Saving pack.toml…");
@@ -59,11 +105,14 @@ export function ExportPage({
         name: name.trim() || manifest.name,
         version: version.trim() || manifest.version,
         author: author.trim(),
+        description: description.trim(),
         mcVersion: mcVersion.trim() || manifest.mc_version,
         loader,
+        loaderVersion: manifest.loader_version ?? null,
       });
       await onRefreshWorkspace();
       onNotify("success", "Saved pack.toml metadata.");
+      void runComplianceLint(lintFormat);
     } catch (err) {
       onNotify("error", `Failed to save pack.toml: ${err}`);
     } finally {
@@ -88,6 +137,15 @@ export function ExportPage({
   }
 
   async function handleExportMrpack() {
+    const report = await runComplianceLint("mrpack");
+    if (report && report.blocking_errors > 0 && !overrideBlock) {
+      onNotify(
+        "error",
+        `Export blocked by ${report.blocking_errors} license compliance error(s). Review checklist or check Override.`
+      );
+      return;
+    }
+
     const outPath = await save({
       title: "Export Modrinth .mrpack",
       defaultPath: `${manifest.name}-${manifest.version}.mrpack`,
@@ -98,8 +156,8 @@ export function ExportPage({
     try {
       const res = await invoke<{
         output_path: string;
-        included_mods: number;
-        included_overrides: number;
+        mod_count: number;
+        override_files: number;
       }>("export_mrpack_cmd", {
         path: workspace.path,
         outputPath: outPath,
@@ -107,7 +165,7 @@ export function ExportPage({
       });
       onNotify(
         "success",
-        `Exported ${res.output_path} (${res.included_mods} mods, ${res.included_overrides} overrides).`
+        `Exported ${res.output_path} (${res.mod_count} mods, ${res.override_files} overrides).`
       );
     } catch (err) {
       onNotify("error", `Modrinth export failed: ${err}`);
@@ -127,8 +185,8 @@ export function ExportPage({
     try {
       const res = await invoke<{
         output_path: string;
-        included_mods: number;
-        included_overrides: number;
+        mod_count: number;
+        override_files: number;
       }>("export_curseforge_zip_cmd", {
         path: workspace.path,
         outputPath: outPath,
@@ -136,7 +194,7 @@ export function ExportPage({
       });
       onNotify(
         "success",
-        `Exported ${res.output_path} (${res.included_mods} mods, ${res.included_overrides} overrides).`
+        `Exported ${res.output_path} (${res.mod_count} mods, ${res.override_files} overrides).`
       );
     } catch (err) {
       onNotify("error", `CurseForge export failed: ${err}`);
@@ -156,15 +214,15 @@ export function ExportPage({
     try {
       const res = await invoke<{
         output_path: string;
-        included_mods: number;
-        included_overrides: number;
+        mod_count: number;
+        override_files: number;
       }>("export_server_pack_cmd", {
         path: workspace.path,
         outputDir: targetDir,
       });
       onNotify(
         "success",
-        `Exported server pack to ${res.output_path} (${res.included_mods} server mods).`
+        `Exported server pack to ${res.output_path} (${res.mod_count} server mods).`
       );
     } catch (err) {
       onNotify("error", `Server pack export failed: ${err}`);
@@ -175,10 +233,10 @@ export function ExportPage({
 
   async function handleGenerateModlist() {
     try {
-      const out = await invoke<string>("generate_modlist_cmd", {
+      await invoke<string>("generate_modlist_cmd", {
         path: workspace.path,
       });
-      onNotify("success", `Generated ${out}`);
+      onNotify("success", "Generated MODLIST.md");
     } catch (err) {
       onNotify("error", `MODLIST.md failed: ${err}`);
     }
@@ -191,11 +249,11 @@ export function ExportPage({
       return;
     }
     try {
-      const out = await invoke<string>("generate_changelog_cmd", {
+      await invoke<string>("generate_changelog_cmd", {
         path: workspace.path,
         snapshotId: latest.id,
       });
-      onNotify("success", `Generated ${out}`);
+      onNotify("success", "Generated CHANGELOG.md");
     } catch (err) {
       onNotify("error", `CHANGELOG.md failed: ${err}`);
     }
@@ -279,7 +337,7 @@ export function ExportPage({
                 <option value="quilt">Quilt</option>
               </select>
             </label>
-            <label className="space-y-1 sm:col-span-2 lg:col-span-5">
+            <label className="space-y-1 sm:col-span-2">
               <span className="text-[var(--muted)]">Author</span>
               <input
                 type="text"
@@ -289,7 +347,128 @@ export function ExportPage({
                 className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 text-[var(--ink)]"
               />
             </label>
+            <label className="space-y-1 sm:col-span-2 lg:col-span-3">
+              <span className="text-[var(--muted)]">Description</span>
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Short summary for Modrinth / CurseForge listings"
+                className="w-full bg-[var(--bg-well)] border border-[var(--border)] rounded px-2.5 py-1.5 text-[var(--ink)]"
+              />
+            </label>
           </div>
+        </section>
+
+        {/* Pre-Publish License & Modrinth Compliance Linter */}
+        <section className="p-4 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ink)]">
+                  Pre-Publish License &amp; Modrinth Compliance Linter
+                </h2>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Checks ARR override redistribution, hashes, client-only leaks,
+                  and Modrinth Markdown rules.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Compliance target format"
+                value={lintFormat}
+                onChange={(e) =>
+                  setLintFormat(
+                    e.target.value as "mrpack" | "curseforge" | "server"
+                  )
+                }
+                className="bg-[var(--bg-well)] border border-[var(--border)] rounded px-2 py-1 text-[11px]"
+              >
+                <option value="mrpack">Modrinth (.mrpack)</option>
+                <option value="curseforge">CurseForge (.zip)</option>
+                <option value="server">Dedicated Server Pack</option>
+              </select>
+              <button
+                type="button"
+                disabled={linting}
+                onClick={() => void runComplianceLint(lintFormat)}
+                className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--bg-well)] hover:bg-[var(--surface-2)] text-[11px] inline-flex items-center gap-1"
+              >
+                <RefreshCw className={`w-3 h-3 ${linting ? "animate-spin" : ""}`} />
+                <span>Re-check</span>
+              </button>
+            </div>
+          </div>
+
+          {compliance && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded bg-[var(--bg-well)] border border-[var(--border)]">
+                <div className="flex items-center gap-2">
+                  {compliance.blocking_errors > 0 ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  )}
+                  <span className="font-semibold text-[var(--ink)]">
+                    {compliance.blocking_errors} blocking error(s) •{" "}
+                    {compliance.warnings} warning(s)
+                  </span>
+                </div>
+                {compliance.blocking_errors > 0 && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-rose-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={overrideBlock}
+                      onChange={(e) => setOverrideBlock(e.target.checked)}
+                      className="accent-rose-500"
+                    />
+                    <span>Override compliance block for local test export</span>
+                  </label>
+                )}
+              </div>
+
+              {compliance.issues.length > 0 && (
+                <div className="max-h-52 overflow-auto space-y-1.5">
+                  {compliance.issues.map((issue, i) => (
+                    <div
+                      key={i}
+                      className="p-2.5 rounded border border-[var(--border)] bg-[var(--bg-well)] space-y-0.5"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] uppercase font-bold ${
+                            issue.severity === "error"
+                              ? "bg-rose-500/20 text-rose-400"
+                              : issue.severity === "warning"
+                                ? "bg-amber-500/20 text-amber-300"
+                                : "bg-sky-500/15 text-sky-400"
+                          }`}
+                        >
+                          {issue.severity}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--faint)]">
+                          [{issue.category}]
+                        </span>
+                        {issue.file_path && (
+                          <span className="font-mono text-[10px] text-[var(--muted)]">
+                            {issue.file_path}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[var(--ink-2)]">{issue.message}</div>
+                      {issue.suggestion && (
+                        <div className="text-[11px] text-[var(--muted)]">
+                          {issue.suggestion}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </section>
 
         {/* Export & Publishing */}

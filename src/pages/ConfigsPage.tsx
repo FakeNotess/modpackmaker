@@ -2,6 +2,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ExternalLink, FileSearch, Search, X } from "lucide-react";
 import { ConfigEditor, type ExternalEditor } from "../components/ConfigEditor";
+import { ConfigScopeBanner } from "../components/ConfigScopeBanner";
 import type { TextMatch } from "../types";
 
 interface ConfigsPageProps {
@@ -22,6 +23,7 @@ export function ConfigsPage({
   const [selectedConfigPath, setSelectedConfigPath] = useState<string | null>(
     null
   );
+  const [refreshTick, setRefreshTick] = useState(0);
 
   async function handleSearch() {
     if (!query.trim()) return;
@@ -40,12 +42,14 @@ export function ConfigsPage({
     }
   }
 
-  async function openExternal(relativePath: string) {
+  async function openExternal(relativePath: string, line?: number) {
     try {
-      await invoke("open_file_in_app", {
+      await invoke("open_in_editor_cmd", {
         path: workspacePath,
         relativePath,
-        editorId: editors[0]?.id ?? "default",
+        editorId: null,
+        line: line ?? null,
+        col: null,
       });
     } catch (err) {
       onNotify("error", `Could not open external editor: ${err}`);
@@ -123,7 +127,7 @@ export function ConfigsPage({
                         if (isConfig) {
                           setSelectedConfigPath(h.relative_path);
                         } else {
-                          void openExternal(h.relative_path);
+                          void openExternal(h.relative_path, h.line_number);
                         }
                       }}
                       className="text-left min-w-0 flex-1 truncate hover:text-[var(--accent)]"
@@ -137,8 +141,8 @@ export function ConfigsPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void openExternal(h.relative_path)}
-                      title="Open in external editor"
+                      onClick={() => void openExternal(h.relative_path, h.line_number)}
+                      title={`Open at line ${h.line_number} in external editor`}
                       className="text-[var(--muted)] hover:text-[var(--ink)] shrink-0"
                     >
                       <ExternalLink className="w-3 h-3" />
@@ -151,8 +155,15 @@ export function ConfigsPage({
         </div>
       )}
 
+      <ConfigScopeBanner
+        workspacePath={workspacePath}
+        onPromoted={() => setRefreshTick((t) => t + 1)}
+        onNotify={onNotify}
+      />
+
       <div className="flex-1 min-h-0 flex">
         <ConfigEditor
+          key={`${workspacePath}:${refreshTick}`}
           workspacePath={workspacePath}
           editors={editors}
           initialFile={selectedConfigPath}
