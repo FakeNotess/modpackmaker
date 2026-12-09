@@ -1,12 +1,27 @@
+use crate::cache_db::CacheIndex;
 use crate::error::Result;
 use crate::manifest::{PackLock, PackManifest};
 use crate::model::Side;
+use crate::rcon::{find_ephemeral_localhost_port, generate_session_rcon_password, RconClient};
+use crate::server_runner::{
+    cleanup_runner_temp_files, ensure_java_for_mc, ensure_managed_server,
+    ensure_spark_in_runner_mods, gc_logging_jvm_args, recommended_java_major,
+    stage_workspace_into_runner, write_stress_server_properties,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use zip::ZipArchive;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1584,6 +1599,443 @@ fn extract_running_ms(line: &str) -> Option<f64> {
 }
 
 // ============================================================================
+// Phase 3: GC Log Analyzer + Spark Profiler & Chunk-Gen Stress Suite
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GcLogSummary {
+    pub peak_heap_mb: f64,
+    pub xmx_mb: f64,
+    pub peak_heap_pct: f64,
+    pub pause_count: usize,
+    pub max_pause_ms: f64,
+    pub total_pause_ms: f64,
+    pub stw_pause_pct: f64,
+    pub leak_suspected: bool,
+    pub post_gc_baseline_mb: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LagCulpritEntry {
+    pub mod_slug: String,
+    pub mod_name: String,
+    pub sample_pct: f64,
+    pub est_mspt: f64,
+    pub hot_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparkStressReport {
+    pub avg_mspt: Option<f64>,
+    pub p95_mspt: Option<f64>,
+    pub gc: Option<GcLogSummary>,
+    pub top_culprits: Vec<LagCulpritEntry>,
+    pub spark_summary: String,
+    pub ran_live_stress: bool,
+}
+
+/// Parse Java 17/21 `-Xlog:gc*` or Java 8 `-XX:+PrintGCDetails` logs into heap/pause metrics
+/// and a monotonic post-GC baseline memory leak heuristic.
+pub fn parse_gc_log(raw: &str, default_xmx_mb: f64) -> GcLogSummary {
+    let mut peak_heap_mb = 0.0f64;
+    let mut xmx_mb = default_xmx_mb;
+    let mut pause_count = 0usize;
+    let mut max_pause_ms = 0.0f64;
+    let mut total_pause_ms = 0.0f64;
+    let mut post_gc_baseline_mb: Vec<f64> = Vec::new();
+    let mut max_uptime_secs = 0.0f64;
+
+    for line in raw.lines() {
+        // Track uptime `[12.345s]`
+        if let Some(pos) = line.find("s]") {
+            let prefix = &line[..pos];
+            if let Some(start) = prefix.rfind('[') {
+                if let Ok(u) = prefix[start + 1..].trim().parse::<f64>() {
+                    if u > max_uptime_secs {
+                        max_uptime_secs = u;
+                    }
+                }
+            }
+        }
+
+        // Parse `1200M->450M(4096M)` or `120000K->45000K(4194304K)` heap transitions
+        if let Some(arrow) = line.find("->") {
+            let before_str: String = line[..arrow]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == 'M' || *c == 'K' || *c == 'G')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let after_rest = &line[arrow + 2..];
+            let after_str: String = after_rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == 'M' || *c == 'K' || *c == 'G')
+                .collect();
+
+            if let Some(before_mb) = parse_gc_size_mb(&before_str) {
+                if before_mb > peak_heap_mb {
+                    peak_heap_mb = before_mb;
+                }
+            }
+            if let Some(after_mb) = parse_gc_size_mb(&after_str) {
+                post_gc_baseline_mb.push((after_mb * 10.0).round() / 10.0);
+                if after_mb > peak_heap_mb {
+                    peak_heap_mb = after_mb;
+                }
+            }
+            if let Some(paren_start) = after_rest.find('(') {
+                if let Some(paren_end) = after_rest[paren_start + 1..].find(')') {
+                    let cap_str = &after_rest[paren_start + 1..paren_start + 1 + paren_end];
+                    if let Some(cap_mb) = parse_gc_size_mb(cap_str) {
+                        if cap_mb > xmx_mb {
+                            xmx_mb = cap_mb;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse pause durations (`24.512ms` or `0.025 secs`)
+        let is_pause_line =
+            line.contains("Pause ") || line.contains("[GC") || line.contains("[Full GC");
+        if is_pause_line {
+            if let Some(ms) = extract_gc_pause_ms(line) {
+                pause_count += 1;
+                total_pause_ms += ms;
+                if ms > max_pause_ms {
+                    max_pause_ms = ms;
+                }
+            }
+        }
+    }
+
+    // Memory leak heuristic: >= 4 post-GC samples with strictly rising trend and >25% net baseline growth
+    let leak_suspected = if post_gc_baseline_mb.len() >= 4 {
+        let first = post_gc_baseline_mb[0];
+        let last = *post_gc_baseline_mb.last().unwrap_or(&first);
+        let rising_steps = post_gc_baseline_mb
+            .windows(2)
+            .filter(|w| w[1] > w[0])
+            .count();
+        rising_steps >= post_gc_baseline_mb.len() - 2 && first > 0.0 && last >= first * 1.25
+    } else {
+        false
+    };
+
+    let peak_heap_pct = if xmx_mb > 0.0 {
+        ((peak_heap_mb / xmx_mb) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let stw_pause_pct = if max_uptime_secs > 0.1 {
+        (((total_pause_ms / 1000.0) / max_uptime_secs) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    GcLogSummary {
+        peak_heap_mb: (peak_heap_mb * 10.0).round() / 10.0,
+        xmx_mb: (xmx_mb * 10.0).round() / 10.0,
+        peak_heap_pct,
+        pause_count,
+        max_pause_ms: (max_pause_ms * 10.0).round() / 10.0,
+        total_pause_ms: (total_pause_ms * 10.0).round() / 10.0,
+        stw_pause_pct,
+        leak_suspected,
+        post_gc_baseline_mb,
+    }
+}
+
+fn parse_gc_size_mb(token: &str) -> Option<f64> {
+    let t = token.trim();
+    if t.len() < 2 {
+        return None;
+    }
+    let unit = t.chars().last()?.to_ascii_uppercase();
+    let num: f64 = t[..t.len() - 1].parse().ok()?;
+    match unit {
+        'G' => Some(num * 1024.0),
+        'M' => Some(num),
+        'K' => Some(num / 1024.0),
+        _ => None,
+    }
+}
+
+fn extract_gc_pause_ms(line: &str) -> Option<f64> {
+    // Unified GC log ends with ` 14.321ms`
+    for tok in line.split_whitespace().rev() {
+        if let Some(num) = tok.strip_suffix("ms") {
+            if let Ok(v) = num.parse::<f64>() {
+                return Some(v);
+            }
+        }
+    }
+    // Java 8 style `0.0451234 secs`
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    for w in parts.windows(2) {
+        if w[1].starts_with("secs") {
+            if let Ok(s) = w[0].parse::<f64>() {
+                return Some(s * 1000.0);
+            }
+        }
+    }
+    None
+}
+
+/// Map hot Java class/package samples from Spark text/JSON output through `cache_db::mod_packages`
+/// to rank the Top 10 laggiest mods.
+pub fn rank_spark_culprits(
+    raw_spark: &str,
+    avg_mspt: f64,
+    cache: Option<&CacheIndex>,
+) -> Vec<LagCulpritEntry> {
+    let mut by_mod: HashMap<String, (String, f64, String)> = HashMap::new();
+
+    for line in raw_spark.lines() {
+        // Match lines containing a percentage like `18.4%` and a Java dotted class name like `com.simibubi.create.Foo`
+        let pct = line.split_whitespace().find_map(|tok| {
+            let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '%');
+            clean.strip_suffix('%').and_then(|n| n.parse::<f64>().ok())
+        });
+        let Some(sample_pct) = pct else {
+            continue;
+        };
+        let hot_class = line.split_whitespace().find(|tok| {
+            tok.contains('.')
+                && tok.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && !tok.starts_with("java.")
+                && !tok.starts_with("net.minecraft.")
+                && !tok.starts_with("sun.")
+        });
+        let Some(class_tok) = hot_class else {
+            continue;
+        };
+        let clean_class = class_tok
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '$')
+            .to_string();
+        if clean_class.is_empty() {
+            continue;
+        }
+
+        let (slug, name) = cache
+            .and_then(|c| c.resolve_class_to_mod(&clean_class))
+            .map(|m| (m.mod_slug, m.mod_name))
+            .unwrap_or_else(|| {
+                let fallback = clean_class
+                    .split('.')
+                    .nth(1)
+                    .or_else(|| clean_class.split('.').next())
+                    .unwrap_or("unknown")
+                    .to_string();
+                (fallback.clone(), fallback)
+            });
+
+        let entry = by_mod
+            .entry(slug)
+            .or_insert_with(|| (name, 0.0, clean_class.clone()));
+        entry.1 += sample_pct;
+    }
+
+    let mut ranked: Vec<LagCulpritEntry> = by_mod
+        .into_iter()
+        .map(|(slug, (mod_name, pct, hot_class))| {
+            let clamped_pct = (pct.min(100.0) * 10.0).round() / 10.0;
+            let est_mspt = ((avg_mspt * (clamped_pct / 100.0)) * 10.0).round() / 10.0;
+            LagCulpritEntry {
+                mod_slug: slug,
+                mod_name,
+                sample_pct: clamped_pct,
+                est_mspt,
+                hot_class,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.sample_pct
+            .partial_cmp(&a.sample_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked.truncate(10);
+    ranked
+}
+
+/// Analyze any existing `gc.log`, `logs/latest.log`, and Spark summary files in `workspace_dir`.
+pub fn analyze_existing_spark_and_gc(workspace_dir: &Path) -> SparkStressReport {
+    let mut dummy_issues = Vec::new();
+    let (avg_mspt, p95_mspt) = run_suite_c_stress_analysis(workspace_dir, 50.0, &mut dummy_issues);
+
+    let gc = [
+        workspace_dir.join("gc.log"),
+        workspace_dir.join("logs/gc.log"),
+        workspace_dir.join(".studio/dumps/gc.log"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .map(|raw| parse_gc_log(&raw, 4096.0));
+
+    let spark_text = [
+        workspace_dir.join(".studio/dumps/spark_summary.txt"),
+        workspace_dir.join("logs/latest.log"),
+    ]
+    .into_iter()
+    .find_map(|p| fs::read_to_string(p).ok())
+    .unwrap_or_default();
+
+    let cache = CacheIndex::open_default();
+    let top_culprits =
+        rank_spark_culprits(&spark_text, avg_mspt.unwrap_or(50.0), cache.as_ref());
+
+    SparkStressReport {
+        avg_mspt,
+        p95_mspt,
+        gc,
+        top_culprits,
+        spark_summary: if spark_text.is_empty() {
+            "No existing Spark/GC profile found. Run the live Spark + GC Stress Suite to profile."
+                .to_string()
+        } else {
+            "Analyzed existing workspace logs & GC profile.".to_string()
+        },
+        ran_live_stress: false,
+    }
+}
+
+/// Run the scripted isolated headless Spark + GC + Chunk-Gen stress suite over localhost RCON.
+pub async fn run_spark_gc_stress_suite(
+    workspace_dir: &Path,
+    preferred_java: Option<&str>,
+    duration_secs: u64,
+    chunk_radius: i32,
+    entity_count: usize,
+) -> Result<SparkStressReport> {
+    let manifest = PackManifest::load(workspace_dir)?;
+    let java_bin = ensure_java_for_mc(&manifest.mc_version, preferred_java).await?;
+    let prepared = ensure_managed_server(&manifest.mc_version, manifest.loader, &java_bin).await?;
+
+    // Stage user mods + isolated Spark into runner (ZERO pollution of user's `mods/`)
+    let _ = stage_workspace_into_runner(workspace_dir, &prepared.runner_dir)?;
+    let runner_mods = prepared.runner_dir.join("mods");
+    let _ = ensure_spark_in_runner_mods(&runner_mods, &manifest.mc_version, manifest.loader).await;
+
+    // Bind ephemeral localhost-only RCON port & random per-session password
+    let rcon_port = find_ephemeral_localhost_port()?;
+    let rcon_pass = generate_session_rcon_password();
+    write_stress_server_properties(&prepared.runner_dir, rcon_port, &rcon_pass)?;
+
+    // Build launch args with GC logging
+    let java_major = recommended_java_major(&manifest.mc_version);
+    let mut launch_args = gc_logging_jvm_args(java_major);
+    launch_args.extend(prepared.launch_args.clone());
+
+    let runner_dir = prepared.runner_dir.clone();
+    let java_owned = prepared.java_bin.clone();
+    let radius = chunk_radius.clamp(16, 256);
+    let dur = duration_secs.clamp(15, 180);
+
+    let mut cmd = Command::new(&java_owned);
+    cmd.args(&launch_args)
+        .current_dir(&runner_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+
+    // Wait up to 90s for server boot (`Done (`) on background thread
+    let booted = tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if line.contains("Done (") && line.contains("For help, type") {
+                    return true;
+                }
+                if start.elapsed() > Duration::from_secs(90) {
+                    return false;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+
+    let mut spark_output = String::new();
+    if booted {
+        // Connect strictly to 127.0.0.1 and execute stress scenario
+        if let Ok(mut rcon) = RconClient::connect_localhost(rcon_port, &rcon_pass).await {
+            let _ = rcon
+                .send_command(&format!("spark profiler start --timeout {dur}"))
+                .await;
+            let _ = rcon
+                .send_command(&format!(
+                    "forceload add -{radius} -{radius} {radius} {radius}"
+                ))
+                .await;
+            for _ in 0..entity_count.min(30) {
+                let _ = rcon.send_command("summon minecraft:zombie 0 80 0").await;
+            }
+            tokio::time::sleep(Duration::from_secs(dur.min(45))).await;
+            if let Ok(tps) = rcon.send_command("spark tps").await {
+                spark_output.push_str(&tps);
+                spark_output.push('\n');
+            }
+            if let Ok(stop_out) = rcon.send_command("spark profiler stop").await {
+                spark_output.push_str(&stop_out);
+                spark_output.push('\n');
+            }
+            let _ = rcon.send_command("stop").await;
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Persist summary artifacts into `.studio/dumps/`
+    let dumps_dir = workspace_dir.join(".studio").join("dumps");
+    let _ = fs::create_dir_all(&dumps_dir);
+    let gc = fs::read_to_string(runner_dir.join("gc.log"))
+        .ok()
+        .map(|raw| {
+            let _ = fs::write(dumps_dir.join("gc.log"), &raw);
+            parse_gc_log(&raw, 4096.0)
+        });
+    if !spark_output.trim().is_empty() {
+        let _ = fs::write(dumps_dir.join("spark_summary.txt"), &spark_output);
+    }
+
+    let mut dummy_issues = Vec::new();
+    let (avg_mspt, p95_mspt) = run_suite_c_stress_analysis(&runner_dir, 50.0, &mut dummy_issues);
+    let cache = CacheIndex::open_default();
+    let top_culprits =
+        rank_spark_culprits(&spark_output, avg_mspt.unwrap_or(50.0), cache.as_ref());
+
+    let _ = cleanup_runner_temp_files(&runner_dir);
+
+    Ok(SparkStressReport {
+        avg_mspt,
+        p95_mspt,
+        gc,
+        top_culprits,
+        spark_summary: if booted {
+            if spark_output.trim().is_empty() {
+                "Stress scenario completed cleanly via localhost RCON.".to_string()
+            } else {
+                spark_output.trim().to_string()
+            }
+        } else {
+            "Headless server did not finish booting within 90s; check Tier-1 Crash Forensics."
+                .to_string()
+        },
+        ran_live_stress: true,
+    })
+}
+
+// ============================================================================
 // Suite E: Multiplayer & Server-Sync Parity Check
 // ============================================================================
 
@@ -1892,5 +2344,29 @@ mod tests {
         assert!(issues.iter().any(|i| i.message.contains("no baseline memory/tick optimizer")));
         assert!(issues.iter().any(|i| i.message.contains("JVM heap mismatch")));
         assert!(issues.iter().any(|i| i.message.contains("Generational ZGC") || i.suggested_fix.as_deref().unwrap_or("").contains("Generational ZGC")));
+    }
+
+    #[test]
+    fn parses_gc_log_with_leak_heuristic_and_ranks_spark_culprits() {
+        let gc_sample = concat!(
+            "[2026-12-08T01:00:01Z][10.0s][info][gc] GC(0) Pause Young (Normal) 1200M->400M(4096M) 12.5ms\n",
+            "[2026-12-08T01:00:11Z][20.0s][info][gc] GC(1) Pause Young (Normal) 1500M->550M(4096M) 18.0ms\n",
+            "[2026-12-08T01:00:21Z][30.0s][info][gc] GC(2) Pause Young (Normal) 1800M->720M(4096M) 25.0ms\n",
+            "[2026-12-08T01:00:31Z][40.0s][info][gc] GC(3) Pause Young (Normal) 2400M->980M(4096M) 45.5ms\n"
+        );
+        let gc = parse_gc_log(gc_sample, 4096.0);
+        assert_eq!(gc.pause_count, 4);
+        assert_eq!(gc.peak_heap_mb, 2400.0);
+        assert_eq!(gc.max_pause_ms, 45.5);
+        assert!(gc.leak_suspected);
+
+        let spark_sample = concat!(
+            "32.5% com.simibubi.create.content.kinetics.KineticBlockEntity.tick\n",
+            "14.0% mezz.jei.common.Internal.tick\n"
+        );
+        let culprits = rank_spark_culprits(spark_sample, 40.0, None);
+        assert_eq!(culprits.len(), 2);
+        assert_eq!(culprits[0].sample_pct, 32.5);
+        assert_eq!(culprits[0].est_mspt, 13.0);
     }
 }
