@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod external_apps;
 pub mod forensics;
+pub mod ftb_quests_i18n;
 pub mod git_init;
 pub mod import;
 pub mod jar_index;
