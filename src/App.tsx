@@ -75,6 +75,8 @@ function App() {
     preferred_editor: "auto",
     preferred_launcher: "auto",
     preferred_git_client: "auto",
+    rcon_port: 25575,
+    rcon_password: "",
   });
   const [externalEditors, setExternalEditors] = useState<ExternalEditor[]>([
     { id: "default", label: "Default App" },
@@ -658,6 +660,7 @@ function App() {
                   setSettingsOpen(true);
                 }}
                 onDisableMod={handleDisableMod}
+                onOpenConfigs={() => setActivePage("configs")}
                 onOpenExternalFile={(rel, line) =>
                   void handleOpenExternalFile(rel, line)
                 }

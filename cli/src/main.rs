@@ -10,10 +10,13 @@ use modpack_core::export::{
     export_curseforge_zip, export_mrpack, export_server_pack, lint_publish_compliance,
 };
 use modpack_core::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
+use modpack_core::ftb_quests_i18n::{extract_ftb_quests_i18n, preview_ftb_quests_i18n};
 use modpack_core::java::{detect_java_installations, run_server_smoke_test};
 use modpack_core::manifest::{init_pack, PackLock, PackManifest};
 use modpack_core::mcp::run_stdio_server;
 use modpack_core::model::{ModLoader, Side};
+use modpack_core::rcon::send_localhost_rcon;
+use modpack_core::settings::AppSettings;
 use modpack_core::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
 use modpack_core::sync::{
     add_curseforge_mod, add_modrinth_mod, prune_orphan_mods, remove_mod, sync_mods_dir, toggle_mod,
@@ -114,6 +117,16 @@ enum Commands {
         #[command(subcommand)]
         action: TweakAction,
     },
+    /// Send commands (e.g. `reload`) to a local 127.0.0.1 Minecraft server over RCON
+    Rcon {
+        #[command(subcommand)]
+        action: RconAction,
+    },
+    /// FTB Quests localization utilities (`extract-i18n`)
+    Quests {
+        #[command(subcommand)]
+        action: QuestsAction,
+    },
     /// Run automated diagnostic suites (`lint`, `scripts`, `stress`, `parity`, `all`) or a headless server smoke test
     Test {
         /// Diagnostic suite name: lint | scripts | stress | parity | all
@@ -162,6 +175,36 @@ enum Commands {
     Rollback { snapshot_id: String },
     /// Check workspace health and list detected launcher instances
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum RconAction {
+    /// Send `/reload` to local 127.0.0.1 test server
+    Reload {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Send an arbitrary console command to local 127.0.0.1 test server
+    Send {
+        command: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        password: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuestsAction {
+    /// Extract hardcoded FTB Quests .snbt strings into en_us.json / en_us.snbt and show coverage
+    ExtractI18n {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        skip_snapshot: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -499,6 +542,62 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
                             "  OVERLAP [{}]: {}",
                             f.family,
                             f.damage_type_ids.join(", ")
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Rcon { action } => {
+            let settings = AppSettings::load();
+            match action {
+                RconAction::Reload { port, password } => {
+                    let p = port.unwrap_or(settings.rcon_port);
+                    let pw = password.unwrap_or(settings.rcon_password);
+                    let resp = send_localhost_rcon(p, &pw, "reload").await?;
+                    println!("{}", if resp.is_empty() { "Reloaded." } else { &resp });
+                }
+                RconAction::Send {
+                    command,
+                    port,
+                    password,
+                } => {
+                    let p = port.unwrap_or(settings.rcon_port);
+                    let pw = password.unwrap_or(settings.rcon_password);
+                    let resp = send_localhost_rcon(p, &pw, &command).await?;
+                    println!("{resp}");
+                }
+            }
+        }
+        Commands::Quests { action } => match action {
+            QuestsAction::ExtractI18n {
+                dry_run,
+                skip_snapshot,
+            } => {
+                if dry_run {
+                    let prev = preview_ftb_quests_i18n(dir)?;
+                    println!(
+                        "FTB Quests i18n dry-run: {} extractable string(s) across {} file(s) -> {}",
+                        prev.total_extractable, prev.files_scanned, prev.target_lang_path
+                    );
+                    for s in prev.samples.iter().take(15) {
+                        println!("  {} = {:?}", s.key, s.original);
+                    }
+                    for c in &prev.coverage {
+                        println!(
+                            "  Locale {}: {:.1}% ({}/{} translated, {} missing)",
+                            c.locale, c.coverage_pct, c.translated_count, c.total_keys, c.missing_count
+                        );
+                    }
+                } else {
+                    let res = extract_ftb_quests_i18n(dir, skip_snapshot)?;
+                    println!(
+                        "Extracted {} string(s) from {} file(s) -> {}",
+                        res.keys_extracted, res.files_updated, res.lang_file_written
+                    );
+                    for c in &res.coverage {
+                        println!(
+                            "  Locale {}: {:.1}% ({}/{} translated, {} missing)",
+                            c.locale, c.coverage_pct, c.translated_count, c.total_keys, c.missing_count
                         );
                     }
                 }

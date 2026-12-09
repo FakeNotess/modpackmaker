@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Activity,
   AlertTriangle,
   ExternalLink,
   FileText,
@@ -9,6 +10,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { ExternalEditor } from "../components/ConfigEditor";
+import { SparkProfileView } from "../components/SparkProfileView";
 import { TestingAutomationPanel } from "../components/TestingAutomationPanel";
 import { Tier1CrashForensicsCard } from "../components/Tier1CrashForensicsCard";
 import type { JavaInstallation, WorkspaceSnapshot } from "../types";
@@ -44,6 +46,7 @@ interface TestingPageProps {
   onSelectedJavaChange: (path: string) => void;
   onManageJava: () => void;
   onDisableMod: (modSlug: string) => Promise<void>;
+  onOpenConfigs: () => void;
   onOpenExternalFile: (relativePath: string, line?: number) => void;
   onNotify: (kind: "success" | "error" | "info", msg: string) => void;
 }
@@ -58,10 +61,11 @@ export function TestingPage({
   onSelectedJavaChange,
   onManageJava,
   onDisableMod,
+  onOpenConfigs,
   onOpenExternalFile,
   onNotify,
 }: TestingPageProps) {
-  const [subTab, setSubTab] = useState<"suites" | "forensics" | "logs">(
+  const [subTab, setSubTab] = useState<"suites" | "spark" | "forensics" | "logs">(
     "suites"
   );
 
@@ -159,6 +163,18 @@ export function TestingPage({
           </button>
           <button
             type="button"
+            onClick={() => setSubTab("spark")}
+            className={`px-3 py-1 rounded-[2px] font-medium inline-flex items-center gap-1.5 ${
+              subTab === "spark"
+                ? "bg-[var(--accent)] text-[var(--accent-ink)] font-semibold"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Spark, GC &amp; RCON</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSubTab("forensics")}
             className={`px-3 py-1 rounded-[2px] font-medium inline-flex items-center gap-1.5 ${
               subTab === "forensics"
@@ -204,6 +220,16 @@ export function TestingPage({
             onManageJava={onManageJava}
             onDisableCulpritMod={(slug) => void onDisableMod(slug)}
             onOpenExternalFile={onOpenExternalFile}
+            onNotify={onNotify}
+          />
+        )}
+
+        {subTab === "spark" && (
+          <SparkProfileView
+            workspacePath={workspace.path}
+            selectedJava={selectedJava}
+            onDisableMod={onDisableMod}
+            onOpenConfigs={onOpenConfigs}
             onNotify={onNotify}
           />
         )}

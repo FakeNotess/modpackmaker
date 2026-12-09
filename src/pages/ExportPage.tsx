@@ -13,6 +13,7 @@ import {
   Upload,
 } from "lucide-react";
 import { MigrationAssistant } from "../components/MigrationAssistant";
+import { QuestI18nPanel } from "../components/QuestI18nPanel";
 import type {
   ModLoader,
   PublishComplianceReport,
@@ -561,6 +562,9 @@ export function ExportPage({
             </button>
           </div>
         </section>
+
+        {/* FTB Quests i18n Extractor & Translation Coverage Matrix */}
+        <QuestI18nPanel workspacePath={workspace.path} onNotify={onNotify} />
 
         {/* Cross-Version & Cross-Loader Migration */}
         <section className="rounded-[4px] border border-[var(--border)] bg-[var(--surface)] overflow-hidden">

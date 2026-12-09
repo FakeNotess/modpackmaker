@@ -2014,7 +2014,7 @@ pub async fn run_spark_gc_stress_suite(
     let top_culprits =
         rank_spark_culprits(&spark_output, avg_mspt.unwrap_or(50.0), cache.as_ref());
 
-    let _ = cleanup_runner_temp_files(&runner_dir);
+    cleanup_runner_temp_files(&runner_dir);
 
     Ok(SparkStressReport {
         avg_mspt,

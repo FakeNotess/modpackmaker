@@ -10,8 +10,9 @@ use modpack_core::config_editor::{
 };
 use modpack_core::curseforge::unified_search;
 use modpack_core::diagnostics_suite::{
-    diagnose_workspace, run_diagnostic_suites, scan_mcreator_mods, DiagnosticItem, MCreatorBadge,
-    SuiteRunReport,
+    analyze_existing_spark_and_gc, diagnose_workspace, run_diagnostic_suites,
+    run_spark_gc_stress_suite, scan_mcreator_mods, DiagnosticItem, MCreatorBadge,
+    SparkStressReport, SuiteRunReport,
 };
 use modpack_core::export::{
     export_curseforge_zip, export_mrpack, export_server_pack, generate_changelog_markdown,
@@ -23,6 +24,10 @@ use modpack_core::external_apps::{
 };
 use modpack_core::forensics::{
     analyze_log_text_tier1, analyze_log_tier1, Tier1ForensicsReport,
+};
+use modpack_core::ftb_quests_i18n::{
+    export_missing_locale_json, extract_ftb_quests_i18n, preview_ftb_quests_i18n,
+    QuestI18nExtractResult, QuestI18nPreview,
 };
 use modpack_core::git_init::{init_modpack_git, is_git_repo};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
@@ -40,6 +45,7 @@ use modpack_core::migrate::{
 use modpack_core::model::{ModLoader, Project, ProjectVersion, Side};
 use modpack_core::modrinth::ModrinthClient;
 use modpack_core::patch_writer::PatchPreview;
+use modpack_core::rcon::send_localhost_rcon;
 use modpack_core::search::{search_workspace_text, TextMatch};
 use modpack_core::settings::{
     clear_jar_cache, get_storage_breakdown, purge_storage, AppSettings, PurgeResult,
@@ -1298,6 +1304,82 @@ async fn forensics_parse_text_cmd(
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn rcon_send_command_cmd(
+    command: String,
+    port: Option<u16>,
+    password: Option<String>,
+) -> Result<String, String> {
+    let settings = AppSettings::load();
+    let p = port.unwrap_or(settings.rcon_port);
+    let pw = password.unwrap_or(settings.rcon_password);
+    send_localhost_rcon(p, &pw, &command)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn analyze_spark_gc_cmd(path: String) -> Result<SparkStressReport, String> {
+    tauri::async_runtime::spawn_blocking(move || analyze_existing_spark_and_gc(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_spark_stress_cmd(
+    app: AppHandle,
+    path: String,
+    java_bin: Option<String>,
+    duration_secs: Option<u64>,
+    chunk_radius: Option<i32>,
+    entity_count: Option<usize>,
+) -> Result<SparkStressReport, String> {
+    emit_runtime_progress(
+        &app,
+        15,
+        "Staging isolated Spark + GC stress runner over localhost RCON...",
+        true,
+    );
+    let res = run_spark_gc_stress_suite(
+        &PathBuf::from(path),
+        java_bin.as_deref(),
+        duration_secs.unwrap_or(45),
+        chunk_radius.unwrap_or(64),
+        entity_count.unwrap_or(10),
+    )
+    .await;
+    emit_runtime_progress(&app, 100, "", false);
+    res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn preview_quests_i18n_cmd(path: String) -> Result<QuestI18nPreview, String> {
+    preview_ftb_quests_i18n(&PathBuf::from(path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn extract_quests_i18n_cmd(
+    path: String,
+    skip_snapshot: Option<bool>,
+) -> Result<QuestI18nExtractResult, String> {
+    extract_ftb_quests_i18n(&PathBuf::from(path), skip_snapshot.unwrap_or(false))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_missing_locale_json_cmd(
+    path: String,
+    locale: String,
+    output_path: Option<String>,
+) -> Result<String, String> {
+    let json_text =
+        export_missing_locale_json(&PathBuf::from(path), &locale).map_err(|e| e.to_string())?;
+    if let Some(out) = output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        std::fs::write(out, &json_text).map_err(|e| e.to_string())?;
+    }
+    Ok(json_text)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1353,6 +1435,12 @@ pub fn run() {
             tweaker_read_raw_cmd,
             tweaker_apply_cmd,
             run_diagnostic_suites_cmd,
+            analyze_spark_gc_cmd,
+            run_spark_stress_cmd,
+            rcon_send_command_cmd,
+            preview_quests_i18n_cmd,
+            extract_quests_i18n_cmd,
+            export_missing_locale_json_cmd,
             forensics_parse_log_cmd,
             forensics_parse_text_cmd,
             run_smoke_test_cmd,

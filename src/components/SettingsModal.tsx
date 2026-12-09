@@ -26,6 +26,8 @@ export interface AppSettings {
   preferred_editor?: string;
   preferred_launcher?: string;
   preferred_git_client?: string;
+  rcon_port?: number;
+  rcon_password?: string;
 }
 
 export interface JavaRuntimeInfo {
@@ -515,6 +517,40 @@ export function SettingsModal({
                       </option>
                     ))}
                   </select>
+                </label>
+              </div>
+            </div>
+
+            {/* Local Test Server RCON (127.0.0.1 only) */}
+            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3.5 space-y-2">
+              <div className="font-semibold text-[var(--ink-2)]">
+                Local Test Server RCON (127.0.0.1 Only)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">RCON Port</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={draft.rcon_port ?? 25575}
+                    onChange={(e) =>
+                      setDraft({ ...draft, rcon_port: Number(e.target.value) })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 font-mono text-xs text-[var(--ink)]"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">RCON Password</span>
+                  <input
+                    type="password"
+                    value={draft.rcon_password ?? ""}
+                    onChange={(e) =>
+                      setDraft({ ...draft, rcon_password: e.target.value })
+                    }
+                    placeholder="Matches server.properties rcon.password"
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 font-mono text-xs text-[var(--ink)]"
+                  />
                 </label>
               </div>
             </div>

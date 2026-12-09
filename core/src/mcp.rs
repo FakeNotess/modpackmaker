@@ -8,9 +8,12 @@ use crate::diagnostics_suite::{diagnose_workspace, run_diagnostic_suites};
 use crate::error::Result;
 use crate::export::lint_publish_compliance;
 use crate::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
+use crate::ftb_quests_i18n::{extract_ftb_quests_i18n, preview_ftb_quests_i18n};
 use crate::java::run_auto_smoke_test;
 use crate::manifest::{PackLock, PackManifest};
 use crate::model::{ModLoader, Side};
+use crate::rcon::send_localhost_rcon;
+use crate::settings::AppSettings;
 use crate::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
 use crate::sync::{
     add_curseforge_mod, add_modrinth_mod, remove_mod, set_mod_pin, set_mod_side, toggle_mod,
@@ -240,6 +243,28 @@ pub fn tool_definitions() -> Value {
                     "max_tokens": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "rcon_command",
+            "description": "Send `/reload` or a console command strictly to a local 127.0.0.1 Minecraft test server over RCON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "password": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "quests_extract_i18n",
+            "description": "Preview or extract hardcoded FTB Quests .snbt strings into en_us.json/en_us.snbt with pre-edit snapshot and translation coverage matrix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["preview", "extract"] }
+                }
+            }
         }
     ])
 }
@@ -360,6 +385,44 @@ pub async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> Str
             match build_tier2_ai_bundle(workspace_dir, log_path, max_tokens) {
                 Ok(bundle) => serde_json::to_string_pretty(&bundle).unwrap_or_default(),
                 Err(e) => format!("Forensics Tier 2 error: {e}"),
+            }
+        }
+        "rcon_command" | "rcon_reload" => {
+            let settings = AppSettings::load();
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("reload");
+            let port = args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .unwrap_or(settings.rcon_port);
+            let password = args
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or(settings.rcon_password);
+            match send_localhost_rcon(port, &password, cmd).await {
+                Ok(out) => json!({ "ok": true, "command": cmd, "response": out }).to_string(),
+                Err(e) => format!("RCON error: {e}"),
+            }
+        }
+        "quests_extract_i18n" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("preview");
+            if action == "extract" {
+                match extract_ftb_quests_i18n(workspace_dir, false) {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("FTB Quests extract error: {e}"),
+                }
+            } else {
+                match preview_ftb_quests_i18n(workspace_dir) {
+                    Ok(prev) => serde_json::to_string_pretty(&prev).unwrap_or_default(),
+                    Err(e) => format!("FTB Quests preview error: {e}"),
+                }
             }
         }
         other => format!("Unknown tool: {other}"),
