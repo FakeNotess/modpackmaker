@@ -19,6 +19,7 @@ pub mod migrate;
 pub mod model;
 pub mod modrinth;
 pub mod patch_writer;
+pub mod rcon;
 pub mod search;
 pub mod server_runner;
 pub mod settings;
