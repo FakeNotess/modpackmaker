@@ -108,9 +108,15 @@ const CREDITS_LIST: {
   },
   {
     name: "KubeJS",
-    role: "In-game & headless server scripting, balance overrides, and stat dump harness",
+    role: "Non-destructive recipe, tag, loot, and combat override scripting target",
     license: "LGPL-3.0",
     url: "https://kubejs.com/",
+  },
+  {
+    name: "Spark",
+    role: "Isolated headless server TPS, MSPT, and GC stress profiling",
+    license: "MIT",
+    url: "https://spark.lucko.me/",
   },
   {
     name: "Tauri v2",
