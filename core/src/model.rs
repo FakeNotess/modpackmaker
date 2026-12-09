@@ -106,6 +106,10 @@ pub struct Project {
     pub url: String,
     pub categories: Vec<String>,
     pub loaders: Vec<String>,
+    #[serde(default)]
+    pub license_id: Option<String>,
+    #[serde(default)]
+    pub allow_mod_distribution: Option<bool>,
 }
 
 /// Normalized mod version metadata.

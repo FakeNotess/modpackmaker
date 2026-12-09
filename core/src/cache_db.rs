@@ -66,10 +66,56 @@ impl CacheIndex {
                 mod_slug TEXT NOT NULL,
                 mod_name TEXT NOT NULL,
                 pw_toml_path TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mod_licenses (
+                project_id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                license_id TEXT,
+                allow_mod_distribution INTEGER
             );",
         )
         .map_err(|e| crate::error::CoreError::Other(format!("SQLite init error: {e}")))?;
         Ok(Self { conn, db_path })
+    }
+
+    /// Cache license SPDX ID and CurseForge distribution permission for a project.
+    pub fn record_license_meta(
+        &self,
+        project_id: &str,
+        platform: &str,
+        license_id: Option<&str>,
+        allow_mod_distribution: Option<bool>,
+    ) -> Result<()> {
+        let allow_int = allow_mod_distribution.map(|b| if b { 1i64 } else { 0i64 });
+        self.conn
+            .execute(
+                "INSERT INTO mod_licenses (project_id, platform, license_id, allow_mod_distribution)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   platform = excluded.platform,
+                   license_id = COALESCE(excluded.license_id, mod_licenses.license_id),
+                   allow_mod_distribution = COALESCE(excluded.allow_mod_distribution, mod_licenses.allow_mod_distribution)",
+                params![project_id, platform, license_id, allow_int],
+            )
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite license write error: {e}")))?;
+        Ok(())
+    }
+
+    /// Look up cached `(license_id, allow_mod_distribution)` for `project_id`.
+    pub fn get_license_meta(&self, project_id: &str) -> Option<(Option<String>, Option<bool>)> {
+        self.conn
+            .query_row(
+                "SELECT license_id, allow_mod_distribution FROM mod_licenses WHERE project_id = ?1",
+                params![project_id],
+                |row| {
+                    let lic: Option<String> = row.get(0)?;
+                    let allow: Option<i64> = row.get(1)?;
+                    Ok((lic, allow.map(|v| v != 0)))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn record_artifact(

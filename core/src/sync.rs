@@ -1,7 +1,9 @@
+use crate::cache_db::CacheIndex;
 use crate::curseforge::CurseForgeClient;
 use crate::error::{CoreError, Result};
 use crate::manifest::{
     sha256_hex, write_packwiz_asset_metafile, LockedMod, PackLock, PackManifest, PackModEntry,
+    StudioMetadata,
 };
 use crate::model::{DependencyKind, Platform, ProjectVersion, Side};
 use crate::modrinth::ModrinthClient;
@@ -136,6 +138,7 @@ pub async fn add_modrinth_mod(
     let mut added = Vec::new();
     let mut skipped_existing = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
+    let mut license_updates: Vec<(String, String, Option<String>, Option<bool>)> = Vec::new();
 
     // Queue: (project_id, is_root, required_by_slug)
     let mut queue: Vec<(String, bool, Option<String>)> = vec![(project.id.clone(), true, None)];
@@ -150,6 +153,12 @@ pub async fn add_modrinth_mod(
         } else {
             client.get_project(&proj_id).await?
         };
+        license_updates.push((
+            proj.slug.clone(),
+            proj.id.clone(),
+            proj.license_id.clone(),
+            proj.allow_mod_distribution,
+        ));
 
         // Ensure manifest entry exists for root mod (and track required_by on lock)
         if is_root && !manifest.mods.iter().any(|m| m.project_id == proj.id) {
@@ -228,6 +237,7 @@ pub async fn add_modrinth_mod(
 
     manifest.save(workspace_dir)?;
     lock.save(workspace_dir)?;
+    record_license_metadata(workspace_dir, "modrinth", &license_updates);
     sync_mods_dir(workspace_dir, &lock).await?;
 
     Ok(AddModOutcome {
@@ -619,6 +629,11 @@ pub async fn add_curseforge_mod(
         });
     }
 
+    let cf_slug = project.slug.clone();
+    let cf_id = project.id.clone();
+    let cf_license = project.license_id.clone();
+    let cf_allow_dist = project.allow_mod_distribution;
+
     let mut added = Vec::new();
     let mut skipped_existing = Vec::new();
     if lock.locked_mods.iter().any(|m| m.project_id == project.id) {
@@ -647,12 +662,48 @@ pub async fn add_curseforge_mod(
 
     manifest.save(workspace_dir)?;
     lock.save(workspace_dir)?;
+    record_license_metadata(
+        workspace_dir,
+        "curseforge",
+        &[(cf_slug, cf_id, cf_license, cf_allow_dist)],
+    );
     sync_mods_dir(workspace_dir, &lock).await?;
 
     Ok(AddModOutcome {
         added,
         skipped_existing,
     })
+}
+
+fn record_license_metadata(
+    workspace_dir: &Path,
+    platform: &str,
+    entries: &[(String, String, Option<String>, Option<bool>)],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut studio = StudioMetadata::load_or_default(workspace_dir);
+    let cache = CacheIndex::open_default();
+    let mut touched = false;
+    for (slug, proj_id, lic, allow_dist) in entries {
+        if let Some(meta) = studio.mods.get_mut(slug) {
+            if lic.is_some() {
+                meta.license_id = lic.clone();
+                touched = true;
+            }
+            if allow_dist.is_some() {
+                meta.allow_mod_distribution = *allow_dist;
+                touched = true;
+            }
+        }
+        if let Some(idx) = &cache {
+            let _ = idx.record_license_meta(proj_id, platform, lic.as_deref(), *allow_dist);
+        }
+    }
+    if touched {
+        let _ = studio.save(workspace_dir);
+    }
 }
 
 fn global_jar_cache_dir() -> Option<PathBuf> {

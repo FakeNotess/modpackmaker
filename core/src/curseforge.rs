@@ -198,6 +198,8 @@ struct CfMod {
     links: Option<CfLinks>,
     #[serde(default)]
     categories: Vec<CfCategory>,
+    #[serde(default)]
+    allow_mod_distribution: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +236,8 @@ impl From<CfMod> for Project {
                 .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}")),
             categories: m.categories.into_iter().map(|c| c.name).collect(),
             loaders: Vec::new(),
+            license_id: None,
+            allow_mod_distribution: m.allow_mod_distribution,
         }
     }
 }
