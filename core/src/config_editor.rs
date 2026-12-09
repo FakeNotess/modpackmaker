@@ -966,4 +966,338 @@ mod tests {
         let opts_raw = read_workspace_file(dir.path(), "options.txt").unwrap();
         assert!(opts_raw.contains("renderDistance:16"));
     }
+
+    #[test]
+    fn config_scope_sync_promotes_serverconfig_with_snapshot() {
+        let dir = tempdir().unwrap();
+        init_pack(dir.path(), "ScopePack", "1.21.1", ModLoader::NeoForge).unwrap();
+        std::fs::create_dir_all(dir.path().join("saves/TestWorld/serverconfig")).unwrap();
+        std::fs::write(
+            dir.path().join("saves/TestWorld/serverconfig/create-server.toml"),
+            "maxKineticSpeed = 512\n",
+        )
+        .unwrap();
+
+        let pending = scan_config_scopes(dir.path()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].status, "missing_in_default");
+        assert_eq!(pending[0].save_name, "TestWorld");
+
+        let promoted = promote_serverconfig_to_default(
+            dir.path(),
+            "TestWorld",
+            "create-server.toml",
+            false,
+        )
+        .unwrap();
+        assert_eq!(promoted, "defaultconfigs/create-server.toml");
+        assert!(dir.path().join("defaultconfigs/create-server.toml").is_file());
+        assert!(!list_snapshots(dir.path()).unwrap().is_empty());
+
+        // Re-scan should now show zero out-of-sync files
+        assert!(scan_config_scopes(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keybind_auditor_is_modifier_aware_and_exports_non_destructive_patch() {
+        let dir = tempdir().unwrap();
+        init_pack(dir.path(), "KeyPack", "1.21.1", ModLoader::NeoForge).unwrap();
+        std::fs::write(
+            dir.path().join("options.txt"),
+            concat!(
+                "key_key.mod_a.dash:key.keyboard.g:SHIFT\n",
+                "key_key.mod_b.crawl:key.keyboard.h:SHIFT\n",
+                "key_key.mod_c.map:key.keyboard.g:SHIFT\n",
+                "key_key.mod_d.unbound:key.keyboard.unknown\n"
+            ),
+        )
+        .unwrap();
+
+        let report = audit_keybinds(dir.path()).unwrap();
+        assert_eq!(report.total_bindings, 3);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].combo, "SHIFT+key.keyboard.g");
+        assert_eq!(report.conflicts[0].bindings.len(), 2);
+
+        let patch_path = export_default_keybinds_patch(
+            dir.path(),
+            &[("key_key.mod_c.map".to_string(), "key.keyboard.m".to_string())],
+            false,
+        )
+        .unwrap();
+        assert_eq!(patch_path, "config/defaultoptions/keybindings.txt");
+        let raw = read_workspace_file(dir.path(), &patch_path).unwrap();
+        assert!(raw.contains("key_key.mod_c.map:key.keyboard.m"));
+        // Original options.txt untouched
+        let orig = read_workspace_file(dir.path(), "options.txt").unwrap();
+        assert!(orig.contains("key_key.mod_c.map:key.keyboard.g:SHIFT"));
+    }
+}
+
+// ============================================================================
+// Phase 1: Config Scope Sync (`saves/*/serverconfig` -> `defaultconfigs/`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigScopeEntry {
+    pub save_name: String,
+    pub filename: String,
+    pub source_rel_path: String,
+    pub target_rel_path: String,
+    pub status: String, // "missing_in_default" | "differs_from_default"
+    pub source_content: String,
+    pub default_content: String,
+}
+
+/// Scan `saves/*/serverconfig/*.{toml,json,json5}` and report files missing from or differing from `defaultconfigs/`.
+pub fn scan_config_scopes(workspace_dir: &Path) -> Result<Vec<ConfigScopeEntry>> {
+    let saves_dir = workspace_dir.join("saves");
+    if !saves_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let default_dir = workspace_dir.join("defaultconfigs");
+    let mut out = Vec::new();
+
+    for save_entry in std::fs::read_dir(&saves_dir)? {
+        let save_entry = save_entry?;
+        let save_path = save_entry.path();
+        if !save_path.is_dir() {
+            continue;
+        }
+        let save_name = save_entry.file_name().to_string_lossy().to_string();
+        let sc_dir = save_path.join("serverconfig");
+        if !sc_dir.is_dir() {
+            continue;
+        }
+        for file_entry in std::fs::read_dir(&sc_dir)? {
+            let file_entry = file_entry?;
+            let p = file_entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let filename = file_entry.file_name().to_string_lossy().to_string();
+            let lower = filename.to_ascii_lowercase();
+            if !(lower.ends_with(".toml") || lower.ends_with(".json") || lower.ends_with(".json5")) {
+                continue;
+            }
+            let source_content = std::fs::read_to_string(&p).unwrap_or_default();
+            let default_path = default_dir.join(&filename);
+            let (status, default_content) = if !default_path.is_file() {
+                ("missing_in_default".to_string(), String::new())
+            } else {
+                let def = std::fs::read_to_string(&default_path).unwrap_or_default();
+                if def.replace("\r\n", "\n") == source_content.replace("\r\n", "\n") {
+                    continue;
+                }
+                ("differs_from_default".to_string(), def)
+            };
+
+            out.push(ConfigScopeEntry {
+                save_name: save_name.clone(),
+                filename: filename.clone(),
+                source_rel_path: format!("saves/{save_name}/serverconfig/{filename}"),
+                target_rel_path: format!("defaultconfigs/{filename}"),
+                status,
+                source_content,
+                default_content,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.filename
+            .cmp(&b.filename)
+            .then_with(|| a.save_name.cmp(&b.save_name))
+    });
+    Ok(out)
+}
+
+/// Promote a single `saves/<save_name>/serverconfig/<filename>` file into `defaultconfigs/<filename>`.
+/// Always creates a snapshot before writing unless `skip_snapshot` is true.
+pub fn promote_serverconfig_to_default(
+    workspace_dir: &Path,
+    save_name: &str,
+    filename: &str,
+    skip_snapshot: bool,
+) -> Result<String> {
+    if save_name.contains("..")
+        || save_name.contains('/')
+        || save_name.contains('\\')
+        || filename.contains("..")
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return Err(CoreError::Other("Invalid save name or config filename.".to_string()));
+    }
+    let src = workspace_dir
+        .join("saves")
+        .join(save_name)
+        .join("serverconfig")
+        .join(filename);
+    if !src.is_file() {
+        return Err(CoreError::Other(format!(
+            "Source serverconfig does not exist: {}",
+            src.display()
+        )));
+    }
+    if !skip_snapshot {
+        let _ = create_snapshot(workspace_dir, &format!("pre_promote_scope_{filename}"));
+    }
+    let content = std::fs::read_to_string(&src)?;
+    let target_rel = format!("defaultconfigs/{filename}");
+    write_workspace_file(workspace_dir, &target_rel, &content)?;
+    Ok(target_rel)
+}
+
+// ============================================================================
+// Phase 1: Modifier-Aware Keybind Conflict Auditor
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindBinding {
+    pub action_id: String,
+    pub key_code: String,
+    pub modifier: Option<String>,
+    pub combo: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindConflict {
+    pub combo: String,
+    pub bindings: Vec<KeybindBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindAuditReport {
+    pub total_bindings: usize,
+    pub conflicts: Vec<KeybindConflict>,
+    pub bindings: Vec<KeybindBinding>,
+}
+
+fn parse_keybind_file(raw: &str, source: &str, out: &mut Vec<KeybindBinding>) {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.starts_with("key_") {
+            continue;
+        }
+        let Some((action_id, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty()
+            || rest.eq_ignore_ascii_case("key.keyboard.unknown")
+            || rest == "0"
+            || rest == "-1"
+        {
+            continue;
+        }
+        // Forge/NeoForge format: `key.keyboard.g:SHIFT` or `key.keyboard.g:NONE`
+        let (key_code, modifier) = if let Some((k, m)) = rest.split_once(':') {
+            let m_up = m.trim().to_ascii_uppercase();
+            let modifier = if m_up.is_empty() || m_up == "NONE" {
+                None
+            } else {
+                Some(m_up)
+            };
+            (k.trim().to_string(), modifier)
+        } else {
+            (rest.to_string(), None)
+        };
+        if key_code.eq_ignore_ascii_case("key.keyboard.unknown") {
+            continue;
+        }
+        let combo = match &modifier {
+            Some(m) => format!("{m}+{key_code}"),
+            None => key_code.clone(),
+        };
+        out.push(KeybindBinding {
+            action_id: action_id.trim().to_string(),
+            key_code,
+            modifier,
+            combo,
+            source: source.to_string(),
+        });
+    }
+}
+
+/// Audit keybindings in `options.txt` and `config/defaultoptions/keybindings.txt`
+/// with modifier-aware conflict detection.
+pub fn audit_keybinds(workspace_dir: &Path) -> Result<KeybindAuditReport> {
+    let mut by_action: HashMap<String, KeybindBinding> = HashMap::new();
+
+    for rel in ["options.txt", "config/defaultoptions/keybindings.txt"] {
+        let p = workspace_dir.join(rel);
+        if p.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let mut parsed = Vec::new();
+                parse_keybind_file(&raw, rel, &mut parsed);
+                for b in parsed {
+                    by_action.insert(b.action_id.clone(), b);
+                }
+            }
+        }
+    }
+
+    let mut bindings: Vec<KeybindBinding> = by_action.into_values().collect();
+    bindings.sort_by(|a, b| a.action_id.cmp(&b.action_id));
+
+    let mut grouped: HashMap<String, Vec<KeybindBinding>> = HashMap::new();
+    for b in &bindings {
+        grouped
+            .entry(b.combo.to_ascii_lowercase())
+            .or_default()
+            .push(b.clone());
+    }
+
+    let mut conflicts: Vec<KeybindConflict> = grouped
+        .into_values()
+        .filter(|list| list.len() > 1)
+        .map(|list| KeybindConflict {
+            combo: list[0].combo.clone(),
+            bindings: list,
+        })
+        .collect();
+    conflicts.sort_by(|a, b| a.combo.cmp(&b.combo));
+
+    Ok(KeybindAuditReport {
+        total_bindings: bindings.len(),
+        conflicts,
+        bindings,
+    })
+}
+
+/// Export a clean, non-destructive default keybind patch to `config/defaultoptions/keybindings.txt`
+/// without overwriting the player's `options.txt`. Creates a pre-edit snapshot unless `skip_snapshot` is true.
+pub fn export_default_keybinds_patch(
+    workspace_dir: &Path,
+    overrides: &[(String, String)],
+    skip_snapshot: bool,
+) -> Result<String> {
+    if !skip_snapshot {
+        let _ = create_snapshot(workspace_dir, "pre_keybind_patch");
+    }
+    let rel = "config/defaultoptions/keybindings.txt";
+    let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if let Ok(existing) = read_workspace_file(workspace_dir, rel) {
+        for line in existing.lines() {
+            if let Some((k, v)) = line.trim().split_once(':') {
+                merged.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    for (k, v) in overrides {
+        let key = if k.starts_with("key_") {
+            k.trim().to_string()
+        } else {
+            format!("key_{}", k.trim())
+        };
+        merged.insert(key, v.trim().to_string());
+    }
+    let mut content = String::from("# Generated by Modpack Studio Keybind Conflict Auditor\n");
+    for (k, v) in merged {
+        content.push_str(&format!("{k}:{v}\n"));
+    }
+    write_workspace_file(workspace_dir, rel, &content)?;
+    Ok(rel.to_string())
 }
