@@ -30,20 +30,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - run: npm ci
-      - run: npm run fetch-sidecars
+      - run: node scripts/fetch-sidecars.mjs --strict
       - run: npm run build
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   publish-tauri:
-    name: Build & Publish (${{ matrix.platform }})
+    name: Desktop Installer (${{ matrix.platform }})
     needs: verify
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: windows-latest
-            args: "--bundles nsis"
+            args: "--bundles nsis,msi"
           - platform: macos-latest
             args: "--target aarch64-apple-darwin --bundles dmg"
           - platform: macos-latest
@@ -77,7 +77,7 @@ jobs:
       - run: npm ci
 
       - name: Provision bundled packwiz sidecars
-        run: node scripts/fetch-sidecars.mjs --all
+        run: node scripts/fetch-sidecars.mjs --all --strict
 
       - name: Build Tauri Installer & Upload Release Assets
         uses: tauri-apps/tauri-action@v0
@@ -86,7 +86,55 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Modpack Studio v__VERSION__"
-          releaseBody: "Zero-setup native installers for Windows (NSIS), macOS (DMG), and Linux (AppImage / DEB) with bundled `packwiz` sidecar and automatic JRE/server provisioning."
+          releaseBody: "Native desktop installers for Windows (NSIS `.exe` + `.msi`), macOS (Apple Silicon & Intel `.dmg`), and Linux (`.AppImage` + `.deb`), plus standalone `modpack` CLI archives."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-cli:
+    name: Standalone CLI (${{ matrix.artifact }})
+    needs: publish-tauri
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: modpack-cli-windows-x86_64.zip
+            ext: .exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: modpack-cli-macos-arm64.tar.gz
+            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: modpack-cli-macos-x86_64.tar.gz
+            ext: ""
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: modpack-cli-linux-x86_64.tar.gz
+            ext: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release CLI binary
+        run: cargo build --release -p modpack-cli --target ${{ matrix.target }}
+      - name: Package Windows CLI zip
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/${{ matrix.target }}/release/modpack.exe", "LICENSE", "README.md" -DestinationPath "${{ matrix.artifact }}"
+      - name: Package Unix CLI tarball
+        if: matrix.os != 'windows-latest'
+        run: |
+          tar -czf "${{ matrix.artifact }}" -C "target/${{ matrix.target }}/release" modpack -C "$GITHUB_WORKSPACE" LICENSE README.md
+      - name: Upload CLI archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          gh release upload "$TAG" "${{ matrix.artifact }}" --clobber

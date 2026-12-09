@@ -77,6 +77,7 @@ interface TestingAutomationPanelProps {
   onSelectedJavaChange: (next: string) => void;
   onManageJava: () => void;
   onDisableCulpritMod?: (jarOrName: string) => void;
+  onOpenExternalFile?: (relativePath: string, line?: number) => void;
   onNotify: (kind: "success" | "error" | "info", msg: string) => void;
 }
 
@@ -101,6 +102,7 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
   onSelectedJavaChange,
   onManageJava,
   onDisableCulpritMod,
+  onOpenExternalFile,
   onNotify,
 }: TestingAutomationPanelProps) {
   const [timeoutSecs, setTimeoutSecs] = useState<number>(180);
@@ -166,18 +168,14 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
       );
     }
     try {
-      const res = useCustomJar
-        ? await invoke<SmokeTestResult>("run_smoke_test_cmd", {
-            path: workspacePath,
-            serverJar: serverJarPath.trim(),
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          })
-        : await invoke<SmokeTestResult>("run_auto_smoke_test_cmd", {
-            path: workspacePath,
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          });
+      const res = await invoke<SmokeTestResult>("run_smoke_test_cmd", {
+        opts: {
+          path: workspacePath,
+          server_jar: useCustomJar ? serverJarPath.trim() : null,
+          java_bin: selectedJava.trim() || null,
+          timeout_secs: timeoutSecs,
+        },
+      });
       setSmokeResult(res);
       onNotify(
         res.passed ? "success" : "error",
@@ -216,19 +214,15 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
               ? { kind: "missing_id", target_id: bisectTargetId.trim() }
               : { kind: "crash" };
 
-      const res = useCustomJar
-        ? await invoke<BisectResult>("run_bisect_cmd", {
-            path: workspacePath,
-            serverJar: serverJarPath.trim(),
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          })
-        : await invoke<BisectResult>("run_auto_bisect_oracle_cmd", {
-            path: workspacePath,
-            oracle: oraclePayload,
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          });
+      const res = await invoke<BisectResult>("run_bisect_cmd", {
+        opts: {
+          path: workspacePath,
+          server_jar: useCustomJar ? serverJarPath.trim() : null,
+          oracle: useCustomJar ? null : oraclePayload,
+          java_bin: selectedJava.trim() || null,
+          timeout_secs: timeoutSecs,
+        },
+      });
       setBisectResult(res);
       onNotify(
         res.culprit ? "info" : "success",
@@ -683,15 +677,32 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
                             {issue.message}
                           </span>
                         </div>
-                        {issue.culprit_mod && onDisableCulpritMod && (
-                          <button
-                            type="button"
-                            onClick={() => onDisableCulpritMod(issue.culprit_mod!)}
-                            className="shrink-0 px-2 py-0.5 rounded border border-[var(--danger-line)] text-[10px] text-[var(--danger)] hover:bg-[var(--danger-soft)]"
-                          >
-                            Disable {issue.culprit_mod}
-                          </button>
-                        )}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {issue.file_path && onOpenExternalFile && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenExternalFile(
+                                  issue.file_path!,
+                                  issue.line ?? undefined
+                                )
+                              }
+                              className="shrink-0 px-2 py-0.5 rounded border border-[var(--border-strong)] text-[10px] font-mono text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                            >
+                              {issue.file_path}
+                              {issue.line ? `:${issue.line}` : ""}
+                            </button>
+                          )}
+                          {issue.culprit_mod && onDisableCulpritMod && (
+                            <button
+                              type="button"
+                              onClick={() => onDisableCulpritMod(issue.culprit_mod!)}
+                              className="shrink-0 px-2 py-0.5 rounded border border-[var(--danger-line)] text-[10px] text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+                            >
+                              Disable {issue.culprit_mod}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {issue.suggested_fix && (
                         <div className="text-[10.5px] text-[var(--muted)]">

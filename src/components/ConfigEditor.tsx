@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import CodeMirror from "@uiw/react-codemirror";
-import { json } from "@codemirror/lang-json";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { ExternalLink } from "lucide-react";
 
 export interface ExternalEditor {
   id: string;
@@ -47,12 +45,14 @@ interface ParsedConfig {
 interface ConfigEditorProps {
   workspacePath: string;
   editors: ExternalEditor[];
+  initialFile?: string | null;
   onStatus: (msg: string) => void;
 }
 
 export function ConfigEditor({
   workspacePath,
   editors,
+  initialFile,
   onStatus,
 }: ConfigEditorProps) {
   const [files, setFiles] = useState<ConfigFileInfo[]>([]);
@@ -87,6 +87,12 @@ export function ConfigEditor({
     setDirty(false);
   }, [workspacePath]);
 
+  useEffect(() => {
+    if (initialFile && initialFile !== selectedPath) {
+      void openConfig(initialFile);
+    }
+  }, [initialFile]);
+
   async function openConfig(relPath: string) {
     try {
       const res = await invoke<ParsedConfig>("parse_config_file_cmd", {
@@ -106,21 +112,13 @@ export function ConfigEditor({
   }
 
   async function handleSave() {
-    if (!selectedPath) return;
+    if (!selectedPath || !parsed || parsed.format === "raw") return;
     try {
-      if (editorView === "visual" && parsed && parsed.format !== "raw") {
-        await invoke("save_config_entries_cmd", {
-          path: workspacePath,
-          relativePath: selectedPath,
-          entries,
-        });
-      } else {
-        await invoke("write_workspace_file_cmd", {
-          path: workspacePath,
-          relativePath: selectedPath,
-          content: rawText,
-        });
-      }
+      await invoke("save_config_entries_cmd", {
+        path: workspacePath,
+        relativePath: selectedPath,
+        entries,
+      });
       setDirty(false);
       onStatus(`Saved ${selectedPath}`);
       await openConfig(selectedPath);
@@ -190,7 +188,7 @@ export function ConfigEditor({
   }, [filteredEntries]);
 
   return (
-    <div className="h-full flex min-h-0 -m-6">
+    <div className="h-full w-full flex-1 flex min-h-0 overflow-hidden">
       {/* Left: Config File List */}
       <aside className="w-64 shrink-0 border-r border-[var(--border)] bg-[var(--bg-well)] flex flex-col min-h-0">
         <div className="p-3 border-b border-[var(--border)] space-y-2">
@@ -579,18 +577,23 @@ export function ConfigEditor({
                 </div>
               </div>
             ) : (
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <CodeMirror
-                  value={rawText}
-                  height="100%"
-                  theme={oneDark}
-                  extensions={parsed.format === "json" ? [json()] : []}
-                  onChange={(val) => {
-                    setRawText(val);
-                    setDirty(true);
-                  }}
-                  style={{ height: "100%", fontSize: "12px" }}
-                />
+              <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-well)]">
+                <div className="px-4 py-2 border-b border-[var(--border)] flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--muted)]">
+                    Read-only raw preview. Edit raw text in your preferred external code editor.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenExternal(editors[0]?.id ?? "default")}
+                    className="px-2.5 py-1 rounded-[3px] border border-[var(--accent-line)] bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] font-medium inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open in {editors[0]?.label ?? "External Editor"}</span>
+                  </button>
+                </div>
+                <pre className="flex-1 overflow-auto p-4 font-mono text-[12px] leading-relaxed text-[var(--ink-2)] whitespace-pre select-text">
+                  {rawText}
+                </pre>
               </div>
             )}
           </>

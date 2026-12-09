@@ -8,7 +8,6 @@ import {
   Heart,
   KeyRound,
   Palette,
-  PanelRight,
   RefreshCw,
   Settings,
   Trash2,
@@ -18,11 +17,17 @@ import {
   StudioFinish,
   useUiPreferencesStore,
 } from "../store/useUiPreferencesStore";
+import type { DetectedExternalApps } from "../types";
 
 export interface AppSettings {
   curseforge_api_key: string;
   default_side: "client" | "server" | "both";
   editor_font_size: number;
+  preferred_editor?: string;
+  preferred_launcher?: string;
+  preferred_git_client?: string;
+  rcon_port?: number;
+  rcon_password?: string;
 }
 
 export interface JavaRuntimeInfo {
@@ -103,9 +108,15 @@ const CREDITS_LIST: {
   },
   {
     name: "KubeJS",
-    role: "In-game & headless server scripting, balance overrides, and stat dump harness",
+    role: "Non-destructive recipe, tag, loot, and combat override scripting target",
     license: "LGPL-3.0",
     url: "https://kubejs.com/",
+  },
+  {
+    name: "Spark",
+    role: "Isolated headless server TPS, MSPT, and GC stress profiling",
+    license: "MIT",
+    url: "https://spark.lucko.me/",
   },
   {
     name: "Tauri v2",
@@ -114,21 +125,9 @@ const CREDITS_LIST: {
     url: "https://tauri.app/",
   },
   {
-    name: "CodeMirror 6",
-    role: "Schema-validated SNBT, JSON/JSON5, TOML, Properties, and JavaScript workbench",
-    license: "MIT",
-    url: "https://codemirror.net/",
-  },
-  {
-    name: "React Flow (@xyflow/react)",
-    role: "Interactive mod-to-library dependency graph visualization",
-    license: "MIT",
-    url: "https://reactflow.dev/",
-  },
-  {
-    name: "SQLite (rusqlite) & libgit2 (git2)",
-    role: "Dual-hash .jar & package reverse index cache, plus zero-install Git fallback",
-    license: "Public Domain / GPL-2.0 w/ Linking Exception",
+    name: "SQLite (rusqlite)",
+    role: "Dual-hash .jar & package reverse index cache",
+    license: "Public Domain / MIT",
     url: "https://www.sqlite.org/",
   },
   {
@@ -172,17 +171,16 @@ export function SettingsModal({
   const [downloadingJava, setDownloadingJava] = useState<number | null>(null);
   const [storage, setStorage] = useState<StorageBreakdown | null>(null);
   const [purgingScope, setPurgingScope] = useState<string | null>(null);
-  const {
-    studioFinish,
-    setStudioFinish,
-    ideContextualDrawer,
-    setIdeContextualDrawer,
-  } = useUiPreferencesStore();
+  const [detectedApps, setDetectedApps] = useState<DetectedExternalApps | null>(null);
+  const { studioFinish, setStudioFinish } = useUiPreferencesStore();
 
   useEffect(() => {
     if (open) {
       setDraft(settings);
       setTab(initialTab);
+      invoke<DetectedExternalApps>("detect_external_apps_cmd")
+        .then(setDetectedApps)
+        .catch(() => {});
     }
   }, [open, settings, initialTab]);
 
@@ -461,34 +459,105 @@ export function SettingsModal({
                   ))}
                 </div>
               </div>
+            </div>
 
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border)]">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-1.5 font-semibold text-[var(--ink-2)]">
-                    <PanelRight className="w-3.5 h-3.5 text-[var(--accent)]" />
-                    <span>IDE Contextual Drawer</span>
-                  </div>
-                  <p className="text-[11px] text-[var(--muted)]">
-                    Auto-open two-way visual form/rule drawer beside CodeMirror when editing configs or rules in Advanced IDE mode.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={ideContextualDrawer}
-                  onClick={() => setIdeContextualDrawer(!ideContextualDrawer)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                    ideContextualDrawer
-                      ? "bg-[var(--accent)]"
-                      : "bg-[var(--surface-hover)]"
-                  }`}
-                >
-                  <span
-                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
-                      ideContextualDrawer ? "translate-x-4" : "translate-x-0"
-                    }`}
+            {/* 3rd-Party App Handoff Preferences */}
+            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3.5 space-y-2.5">
+              <div className="font-semibold text-[var(--ink-2)]">
+                3rd-Party App Handoff
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Code Editor</span>
+                  <select
+                    value={draft.preferred_editor ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({ ...draft, preferred_editor: e.target.value })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.editors ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Launcher</span>
+                  <select
+                    value={draft.preferred_launcher ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({ ...draft, preferred_launcher: e.target.value })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.launchers ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">Git / Terminal</span>
+                  <select
+                    value={draft.preferred_git_client ?? "auto"}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        preferred_git_client: e.target.value,
+                      })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 text-xs text-[var(--ink)]"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    {(detectedApps?.git_terminals ?? []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                        {a.available ? "" : " (not found)"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {/* Local Test Server RCON (127.0.0.1 only) */}
+            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-well)] p-3.5 space-y-2">
+              <div className="font-semibold text-[var(--ink-2)]">
+                Local Test Server RCON (127.0.0.1 Only)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">RCON Port</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={draft.rcon_port ?? 25575}
+                    onChange={(e) =>
+                      setDraft({ ...draft, rcon_port: Number(e.target.value) })
+                    }
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 font-mono text-xs text-[var(--ink)]"
                   />
-                </button>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--muted)]">RCON Password</span>
+                  <input
+                    type="password"
+                    value={draft.rcon_password ?? ""}
+                    onChange={(e) =>
+                      setDraft({ ...draft, rcon_password: e.target.value })
+                    }
+                    placeholder="Matches server.properties rcon.password"
+                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded px-2 py-1 font-mono text-xs text-[var(--ink)]"
+                  />
+                </label>
               </div>
             </div>
 
@@ -761,15 +830,16 @@ export function SettingsModal({
                       {item.role}
                     </p>
                   </div>
-                  <a
-                    href={item.url}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void invoke("open_external_url_cmd", { url: item.url });
+                    }}
                     className="shrink-0 text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-1 pt-0.5"
                   >
                     <span>Site</span>
                     <ExternalLink className="w-3 h-3" />
-                  </a>
+                  </button>
                 </div>
               ))}
             </div>

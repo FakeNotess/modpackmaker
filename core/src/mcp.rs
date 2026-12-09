@@ -1,18 +1,28 @@
-use crate::balance::{run_auto_headless_gear_dump, scan_balance_audit};
 use crate::bisect::{run_auto_bisect, ModDependencyDag};
-use crate::config_editor::{list_config_files, parse_config_file, patch_config_key, ConfigValue};
+use crate::config_editor::{
+    audit_keybinds, list_config_files, parse_config_file, patch_config_key,
+    promote_serverconfig_to_default, scan_config_scopes, ConfigValue,
+};
 use crate::curseforge::unified_search;
-use crate::diagnostics::diagnose_workspace;
-use crate::diagnostics_suite::run_diagnostic_suites;
+use crate::diagnostics_suite::{diagnose_workspace, run_diagnostic_suites};
 use crate::error::Result;
+use crate::export::lint_publish_compliance;
 use crate::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
+use crate::ftb_quests_i18n::{extract_ftb_quests_i18n, preview_ftb_quests_i18n};
 use crate::java::run_auto_smoke_test;
 use crate::manifest::{PackLock, PackManifest};
 use crate::model::{ModLoader, Side};
+use crate::rcon::send_localhost_rcon;
+use crate::settings::AppSettings;
 use crate::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
 use crate::sync::{
     add_curseforge_mod, add_modrinth_mod, remove_mod, set_mod_pin, set_mod_side, toggle_mod,
     update_all_mods,
+};
+use crate::tweaker::{
+    scan_tweaker_workbench_with_base, tweak_ban_item, tweak_disable_placed_feature,
+    tweak_modify_loot_table,
+    tweak_override_tag, tweak_remove_recipe, tweak_unify_damage_types, tweak_unify_material,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -121,27 +131,60 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "config_patch",
-            "description": "List configs, read parsed typed keys, or patch a typed key in TOML/JSON/JSON5/Properties files with automatic pre-edit snapshot creation.",
+            "description": "List configs, read parsed typed keys, patch a typed key, scan/promote serverconfig scopes, or audit keybind conflicts (auto-snapshots before writes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "read", "patch"] },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "patch", "sync_scopes", "promote_scope", "audit_keybinds"]
+                    },
                     "relative_path": { "type": "string" },
                     "key_path": { "type": "string" },
-                    "value": {}
+                    "value": {},
+                    "save_name": { "type": "string" },
+                    "filename": { "type": "string" }
                 },
                 "required": ["action"]
             }
         },
         {
-            "name": "audit_run",
-            "description": "Run static balance audit or trigger headless stat dump (`headless: true`) and return OP gear outliers and overlapping damage types.",
+            "name": "publish_lint",
+            "description": "Run Pre-Publish License & Modrinth Compliance Linter before exporting (.mrpack, curseforge, server).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "headless": { "type": "boolean" },
-                    "timeout_secs": { "type": "integer" }
+                    "target_format": { "type": "string", "enum": ["mrpack", "curseforge", "server"] }
                 }
+            }
+        },
+        {
+            "name": "tweaker_run",
+            "description": "Scan the SHA-256 cached JAR index across all 6 Tweaking Workbench lenses (recipes, tags, worldgen, loot, rpg, raw) or generate non-destructive KubeJS/datapack patches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["scan", "remove_recipe", "unify", "ban_item", "override_tag", "disable_feature", "modify_loot", "unify_damage"]
+                    },
+                    "recipe_id": { "type": "string" },
+                    "material": { "type": "string" },
+                    "canonical_mod": { "type": "string" },
+                    "target_mode": { "type": "string", "enum": ["kubejs", "almost_unified"] },
+                    "item_id": { "type": "string" },
+                    "category": { "type": "string" },
+                    "tag_id": { "type": "string" },
+                    "values": { "type": "array", "items": { "type": "string" } },
+                    "feature_id": { "type": "string" },
+                    "table_id": { "type": "string" },
+                    "loot_action": { "type": "string", "enum": ["remove", "scale"] },
+                    "weight_multiplier": { "type": "number" },
+                    "family": { "type": "string" },
+                    "damage_type_ids": { "type": "array", "items": { "type": "string" } },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["action"]
             }
         },
         {
@@ -201,6 +244,28 @@ pub fn tool_definitions() -> Value {
                     "max_tokens": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "rcon_command",
+            "description": "Send `/reload` or a console command strictly to a local 127.0.0.1 Minecraft test server over RCON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "password": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "quests_extract_i18n",
+            "description": "Preview or extract hardcoded FTB Quests .snbt strings into en_us.json/en_us.snbt with pre-edit snapshot and translation coverage matrix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["preview", "extract"] }
+                }
+            }
         }
     ])
 }
@@ -240,25 +305,17 @@ pub async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> Str
         },
         "mod_manage" => handle_mod_manage(workspace_dir, args).await,
         "config_patch" => handle_config_patch(workspace_dir, args),
-        "audit_run" => {
-            let headless = args
-                .get("headless")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let timeout = args
-                .get("timeout_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(180);
-            if headless {
-                match run_auto_headless_gear_dump(workspace_dir, None, timeout).await {
-                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
-                    Err(e) => format!("Headless audit failed: {e}"),
-                }
-            } else {
-                let report = scan_balance_audit(workspace_dir);
-                serde_json::to_string_pretty(&report).unwrap_or_default()
+        "publish_lint" => {
+            let target = args
+                .get("target_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mrpack");
+            match lint_publish_compliance(workspace_dir, target) {
+                Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+                Err(e) => format!("Publish lint error: {e}"),
             }
         }
+        "tweaker_run" | "audit_run" => handle_tweaker_run(workspace_dir, args),
         "bisect_crash" => {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("smoke");
             let timeout = args
@@ -329,6 +386,44 @@ pub async fn execute_tool(workspace_dir: &Path, name: &str, args: &Value) -> Str
             match build_tier2_ai_bundle(workspace_dir, log_path, max_tokens) {
                 Ok(bundle) => serde_json::to_string_pretty(&bundle).unwrap_or_default(),
                 Err(e) => format!("Forensics Tier 2 error: {e}"),
+            }
+        }
+        "rcon_command" | "rcon_reload" => {
+            let settings = AppSettings::load();
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("reload");
+            let port = args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16)
+                .unwrap_or(settings.rcon_port);
+            let password = args
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or(settings.rcon_password);
+            match send_localhost_rcon(port, &password, cmd).await {
+                Ok(out) => json!({ "ok": true, "command": cmd, "response": out }).to_string(),
+                Err(e) => format!("RCON error: {e}"),
+            }
+        }
+        "quests_extract_i18n" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("preview");
+            if action == "extract" {
+                match extract_ftb_quests_i18n(workspace_dir, false) {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("FTB Quests extract error: {e}"),
+                }
+            } else {
+                match preview_ftb_quests_i18n(workspace_dir) {
+                    Ok(prev) => serde_json::to_string_pretty(&prev).unwrap_or_default(),
+                    Err(e) => format!("FTB Quests preview error: {e}"),
+                }
             }
         }
         other => format!("Unknown tool: {other}"),
@@ -430,6 +525,118 @@ async fn handle_mod_manage(workspace_dir: &Path, args: &Value) -> String {
     }
 }
 
+fn handle_tweaker_run(workspace_dir: &Path, args: &Value) -> String {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("scan");
+    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+    match action {
+        "scan" => match scan_tweaker_workbench_with_base(workspace_dir) {
+            Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+            Err(e) => format!("Tweaker scan failed: {e}"),
+        },
+        "remove_recipe" => {
+            let Some(id) = args.get("recipe_id").and_then(|v| v.as_str()) else {
+                return "Missing `recipe_id`.".to_string();
+            };
+            match tweak_remove_recipe(workspace_dir, id, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Remove recipe failed: {e}"),
+            }
+        }
+        "unify" => {
+            let Some(mat) = args.get("material").and_then(|v| v.as_str()) else {
+                return "Missing `material`.".to_string();
+            };
+            let Some(canon) = args.get("canonical_mod").and_then(|v| v.as_str()) else {
+                return "Missing `canonical_mod`.".to_string();
+            };
+            let mode = args
+                .get("target_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("kubejs");
+            match tweak_unify_material(workspace_dir, mat, canon, mode, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Unify failed: {e}"),
+            }
+        }
+        "ban_item" => {
+            let Some(item) = args.get("item_id").and_then(|v| v.as_str()) else {
+                return "Missing `item_id`.".to_string();
+            };
+            match tweak_ban_item(workspace_dir, item, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Ban item failed: {e}"),
+            }
+        }
+        "override_tag" => {
+            let cat = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tag_item");
+            let Some(tag_id) = args.get("tag_id").and_then(|v| v.as_str()) else {
+                return "Missing `tag_id`.".to_string();
+            };
+            let vals: Vec<String> = args
+                .get("values")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match tweak_override_tag(workspace_dir, cat, tag_id, &vals, false, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Override tag failed: {e}"),
+            }
+        }
+        "disable_feature" => {
+            let Some(fid) = args.get("feature_id").and_then(|v| v.as_str()) else {
+                return "Missing `feature_id`.".to_string();
+            };
+            match tweak_disable_placed_feature(workspace_dir, fid, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Disable feature failed: {e}"),
+            }
+        }
+        "modify_loot" => {
+            let Some(table) = args.get("table_id").and_then(|v| v.as_str()) else {
+                return "Missing `table_id`.".to_string();
+            };
+            let Some(item) = args.get("item_id").and_then(|v| v.as_str()) else {
+                return "Missing `item_id`.".to_string();
+            };
+            let act = args
+                .get("loot_action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remove");
+            let mult = args.get("weight_multiplier").and_then(|v| v.as_f64());
+            match tweak_modify_loot_table(workspace_dir, table, item, act, mult, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Modify loot failed: {e}"),
+            }
+        }
+        "unify_damage" => {
+            let Some(fam) = args.get("family").and_then(|v| v.as_str()) else {
+                return "Missing `family`.".to_string();
+            };
+            let ids: Vec<String> = args
+                .get("damage_type_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match tweak_unify_damage_types(workspace_dir, fam, &ids, true, dry_run, false) {
+                Ok(p) => serde_json::to_string_pretty(&p).unwrap_or_default(),
+                Err(e) => format!("Unify damage failed: {e}"),
+            }
+        }
+        other => format!("Unknown tweaker_run action: {other}"),
+    }
+}
+
 fn handle_config_patch(workspace_dir: &Path, args: &Value) -> String {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
     match action {
@@ -464,6 +671,26 @@ fn handle_config_patch(workspace_dir: &Path, args: &Value) -> String {
                 Err(e) => format!("Config patch failed: {e}"),
             }
         }
+        "sync_scopes" => match scan_config_scopes(workspace_dir) {
+            Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_default(),
+            Err(e) => format!("Scope scan error: {e}"),
+        },
+        "promote_scope" => {
+            let Some(save_name) = args.get("save_name").and_then(|v| v.as_str()) else {
+                return "Missing `save_name`.".to_string();
+            };
+            let Some(filename) = args.get("filename").and_then(|v| v.as_str()) else {
+                return "Missing `filename`.".to_string();
+            };
+            match promote_serverconfig_to_default(workspace_dir, save_name, filename, false) {
+                Ok(target) => json!({ "promoted": target }).to_string(),
+                Err(e) => format!("Promote scope error: {e}"),
+            }
+        }
+        "audit_keybinds" => match audit_keybinds(workspace_dir) {
+            Ok(report) => serde_json::to_string_pretty(&report).unwrap_or_default(),
+            Err(e) => format!("Keybind audit error: {e}"),
+        },
         other => format!("Unknown config_patch action: {other}"),
     }
 }

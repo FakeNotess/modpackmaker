@@ -97,6 +97,8 @@ impl ModrinthClient {
                 url: format!("https://modrinth.com/{project_type}/{}", hit.slug),
                 categories: hit.categories,
                 loaders: Vec::new(),
+                license_id: hit.license,
+                allow_mod_distribution: Some(true),
             })
             .collect())
     }
@@ -124,6 +126,8 @@ impl ModrinthClient {
             url: format!("https://modrinth.com/mod/{}", p.slug),
             categories: p.categories,
             loaders: p.loaders,
+            license_id: p.license.map(|l| l.id),
+            allow_mod_distribution: Some(true),
         })
     }
 
@@ -217,6 +221,8 @@ impl ModrinthClient {
                 url: format!("https://modrinth.com/mod/{}", p.slug),
                 categories: p.categories,
                 loaders: p.loaders,
+                license_id: p.license.map(|l| l.id),
+                allow_mod_distribution: Some(true),
             })
             .collect())
     }
@@ -237,6 +243,13 @@ struct SearchHit {
     icon_url: Option<String>,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    license: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawLicense {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +264,8 @@ struct RawProject {
     categories: Vec<String>,
     #[serde(default)]
     loaders: Vec<String>,
+    #[serde(default)]
+    license: Option<RawLicense>,
 }
 
 #[derive(Deserialize)]

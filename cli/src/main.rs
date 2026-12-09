@@ -1,20 +1,28 @@
 use clap::{Parser, Subcommand};
 use modpack_core::adopt::adopt_workspace;
 use modpack_core::bisect::{bisect_mods, run_auto_bisect_with_oracle, BisectOracle};
+use modpack_core::config_editor::{
+    audit_keybinds, promote_serverconfig_to_default, scan_config_scopes,
+};
 use modpack_core::curseforge::unified_search;
-use modpack_core::diagnostics::diagnose_workspace;
-use modpack_core::diagnostics_suite::run_diagnostic_suites;
-use modpack_core::export::{export_curseforge_zip, export_mrpack, export_server_pack};
+use modpack_core::diagnostics_suite::{diagnose_workspace, run_diagnostic_suites};
+use modpack_core::export::{
+    export_curseforge_zip, export_mrpack, export_server_pack, lint_publish_compliance,
+};
 use modpack_core::forensics::{analyze_log_tier1, build_tier2_ai_bundle};
+use modpack_core::ftb_quests_i18n::{extract_ftb_quests_i18n, preview_ftb_quests_i18n};
 use modpack_core::java::{detect_java_installations, run_server_smoke_test};
 use modpack_core::manifest::{init_pack, PackLock, PackManifest};
 use modpack_core::mcp::run_stdio_server;
 use modpack_core::model::{ModLoader, Side};
+use modpack_core::rcon::send_localhost_rcon;
+use modpack_core::settings::AppSettings;
 use modpack_core::snapshot::{create_snapshot, list_snapshots, rollback_snapshot};
 use modpack_core::sync::{
     add_curseforge_mod, add_modrinth_mod, prune_orphan_mods, remove_mod, sync_mods_dir, toggle_mod,
     update_all_mods,
 };
+use modpack_core::tweaker::{scan_tweaker_workbench_with_base, tweak_unify_material};
 use modpack_core::workspace::detect_launcher_instances;
 use std::path::{Path, PathBuf};
 
@@ -87,11 +95,37 @@ enum Commands {
     /// Export the pack as a side-aware .mrpack or CurseForge .zip archive
     Export {
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         #[arg(long, default_value = "mrpack")]
         format: String,
         #[arg(long, default_value = "both")]
         side: Side,
+        /// Run Pre-Publish License & Modrinth Compliance Linter before exporting
+        #[arg(long)]
+        check_compliance: bool,
+        /// Force export even when blocking compliance errors are found
+        #[arg(long)]
+        force: bool,
+    },
+    /// Config utilities (`sync-scopes` for serverconfig -> defaultconfigs, `audit-keybinds`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Tweaking Workbench CLI (`scan`, `unify`, `worldgen`, `loot`, `rpg`)
+    Tweak {
+        #[command(subcommand)]
+        action: TweakAction,
+    },
+    /// Send commands (e.g. `reload`) to a local 127.0.0.1 Minecraft server over RCON
+    Rcon {
+        #[command(subcommand)]
+        action: RconAction,
+    },
+    /// FTB Quests localization utilities (`extract-i18n`)
+    Quests {
+        #[command(subcommand)]
+        action: QuestsAction,
     },
     /// Run automated diagnostic suites (`lint`, `scripts`, `stress`, `parity`, `all`) or a headless server smoke test
     Test {
@@ -141,6 +175,67 @@ enum Commands {
     Rollback { snapshot_id: String },
     /// Check workspace health and list detected launcher instances
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum RconAction {
+    /// Send `/reload` to local 127.0.0.1 test server
+    Reload {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Send an arbitrary console command to local 127.0.0.1 test server
+    Send {
+        command: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        password: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuestsAction {
+    /// Extract hardcoded FTB Quests .snbt strings into en_us.json / en_us.snbt and show coverage
+    ExtractI18n {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        skip_snapshot: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TweakAction {
+    /// Scan all 6 Tweaking Workbench lenses via SHA-256 cached JAR index
+    Scan,
+    /// Generate material unification script or Almost Unified config
+    Unify {
+        material: String,
+        #[arg(long)]
+        canonical_mod: String,
+        #[arg(long, default_value = "kubejs")]
+        mode: String,
+    },
+    /// Inspect worldgen structure_set salt collisions & placed ore features
+    Worldgen,
+    /// Reverse-lookup an item ID across all indexed loot tables
+    Loot { item_id: String },
+    /// Inspect RPG gear outliers and elemental damage type overlaps
+    Rpg,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Scan saves/*/serverconfig against defaultconfigs/ and optionally promote all
+    SyncScopes {
+        #[arg(long)]
+        promote_all: bool,
+    },
+    /// Run modifier-aware keybind conflict audit on options.txt & defaultoptions
+    AuditKeybinds,
 }
 
 #[derive(Subcommand)]
@@ -294,21 +389,220 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
             output,
             format,
             side,
+            check_compliance,
+            force,
         } => {
+            if check_compliance || output.is_none() {
+                let report = lint_publish_compliance(dir, &format)?;
+                println!(
+                    "Compliance ({}): {} blocking error(s), {} warning(s)",
+                    report.target_format, report.blocking_errors, report.warnings
+                );
+                for issue in &report.issues {
+                    println!(
+                        "  [{}] [{}] {}",
+                        issue.severity.to_uppercase(),
+                        issue.category,
+                        issue.message
+                    );
+                }
+                if report.blocking_errors > 0 && !force {
+                    return Err("Export blocked by compliance errors (pass --force to override)."
+                        .into());
+                }
+                if output.is_none() {
+                    return Ok(());
+                }
+            }
+            let out_path = output.ok_or("Missing --output path")?;
             let outcome = if format.eq_ignore_ascii_case("curseforge")
                 || format.eq_ignore_ascii_case("zip")
             {
-                export_curseforge_zip(dir, &output, side)?
+                export_curseforge_zip(dir, &out_path, side)?
             } else if format.eq_ignore_ascii_case("server") {
-                export_server_pack(dir, &output)?
+                export_server_pack(dir, &out_path)?
             } else {
-                export_mrpack(dir, &output, side)?
+                export_mrpack(dir, &out_path, side)?
             };
             println!(
                 "Exported {} ({} mods, {} override files)",
                 outcome.output_path, outcome.mod_count, outcome.override_files
             );
         }
+        Commands::Config { action } => match action {
+            ConfigAction::SyncScopes { promote_all } => {
+                let entries = scan_config_scopes(dir)?;
+                if entries.is_empty() {
+                    println!("All saves/*/serverconfig files are in sync with defaultconfigs/.");
+                } else {
+                    println!("Found {} out-of-sync serverconfig file(s):", entries.len());
+                    for e in &entries {
+                        println!("  [{}] {} -> {}", e.status, e.source_rel_path, e.target_rel_path);
+                        if promote_all {
+                            let target =
+                                promote_serverconfig_to_default(dir, &e.save_name, &e.filename, false)?;
+                            println!("    Promoted -> {target}");
+                        }
+                    }
+                }
+            }
+            ConfigAction::AuditKeybinds => {
+                let report = audit_keybinds(dir)?;
+                println!(
+                    "Keybind audit: {} active binding(s), {} conflict(s)",
+                    report.total_bindings,
+                    report.conflicts.len()
+                );
+                for c in &report.conflicts {
+                    let names: Vec<&str> = c.bindings.iter().map(|b| b.action_id.as_str()).collect();
+                    println!("  CONFLICT [{}]: {}", c.combo, names.join(", "));
+                }
+            }
+        },
+        Commands::Tweak { action } => match action {
+            TweakAction::Scan => {
+                let r = scan_tweaker_workbench_with_base(dir)?;
+                println!(
+                    "JAR Index ({} jars, {} cache hits, {} overrides, MC {} / {}):",
+                    r.scanned_jars,
+                    r.cache_hits,
+                    r.override_entries,
+                    r.layout.mc_version,
+                    r.layout.common_tag_ns
+                );
+                println!(
+                    "  Recipes: {} total, {} collision(s), {} material unification group(s)",
+                    r.recipes.total_recipes,
+                    r.recipes.collisions.len(),
+                    r.recipes.unification_groups.len()
+                );
+                println!("  Tags: {}", r.tags.len());
+                println!(
+                    "  Worldgen: {} structure sets ({} duplicate salts), {} placed features",
+                    r.worldgen.structure_sets.len(),
+                    r.worldgen.duplicate_salt_count,
+                    r.worldgen.placed_features.len()
+                );
+                println!("  Loot tables: {}", r.loot_tables.len());
+                println!(
+                    "  RPG: {} gear items ({} outliers), {} overlapping damage families",
+                    r.rpg.gear.len(),
+                    r.rpg.outlier_count,
+                    r.rpg.overlapping_families
+                );
+            }
+            TweakAction::Unify {
+                material,
+                canonical_mod,
+                mode,
+            } => {
+                let p = tweak_unify_material(dir, &material, &canonical_mod, &mode, false, false)?;
+                println!("Wrote unification patch -> {}", p.relative_path);
+            }
+            TweakAction::Worldgen => {
+                let r = scan_tweaker_workbench_with_base(dir)?;
+                for s in &r.worldgen.structure_sets {
+                    if s.duplicate_salt || s.crowded_warning {
+                        println!(
+                            "  [{}] {} (salt={:?}, spacing={:?}, sep={:?})",
+                            if s.duplicate_salt { "DUP_SALT" } else { "CROWDED" },
+                            s.id,
+                            s.salt,
+                            s.spacing,
+                            s.separation
+                        );
+                    }
+                }
+            }
+            TweakAction::Loot { item_id } => {
+                let r = scan_tweaker_workbench_with_base(dir)?;
+                let needle = item_id.to_ascii_lowercase();
+                for t in &r.loot_tables {
+                    for d in &t.drops {
+                        if d.item.to_ascii_lowercase().contains(&needle) {
+                            println!(
+                                "  {} ({}) -> {} (weight={}, rolls={})",
+                                t.id, t.source, d.item, d.weight, d.rolls
+                            );
+                        }
+                    }
+                }
+            }
+            TweakAction::Rpg => {
+                let r = scan_tweaker_workbench_with_base(dir)?;
+                println!(
+                    "RPG Audit: {} gear ({} outliers), {} overlapping damage families",
+                    r.rpg.gear.len(),
+                    r.rpg.outlier_count,
+                    r.rpg.overlapping_families
+                );
+                for f in &r.rpg.damage_families {
+                    if f.overlap_warning {
+                        println!(
+                            "  OVERLAP [{}]: {}",
+                            f.family,
+                            f.damage_type_ids.join(", ")
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Rcon { action } => {
+            let settings = AppSettings::load();
+            match action {
+                RconAction::Reload { port, password } => {
+                    let p = port.unwrap_or(settings.rcon_port);
+                    let pw = password.unwrap_or(settings.rcon_password);
+                    let resp = send_localhost_rcon(p, &pw, "reload").await?;
+                    println!("{}", if resp.is_empty() { "Reloaded." } else { &resp });
+                }
+                RconAction::Send {
+                    command,
+                    port,
+                    password,
+                } => {
+                    let p = port.unwrap_or(settings.rcon_port);
+                    let pw = password.unwrap_or(settings.rcon_password);
+                    let resp = send_localhost_rcon(p, &pw, &command).await?;
+                    println!("{resp}");
+                }
+            }
+        }
+        Commands::Quests { action } => match action {
+            QuestsAction::ExtractI18n {
+                dry_run,
+                skip_snapshot,
+            } => {
+                if dry_run {
+                    let prev = preview_ftb_quests_i18n(dir)?;
+                    println!(
+                        "FTB Quests i18n dry-run: {} extractable string(s) across {} file(s) -> {}",
+                        prev.total_extractable, prev.files_scanned, prev.target_lang_path
+                    );
+                    for s in prev.samples.iter().take(15) {
+                        println!("  {} = {:?}", s.key, s.original);
+                    }
+                    for c in &prev.coverage {
+                        println!(
+                            "  Locale {}: {:.1}% ({}/{} translated, {} missing)",
+                            c.locale, c.coverage_pct, c.translated_count, c.total_keys, c.missing_count
+                        );
+                    }
+                } else {
+                    let res = extract_ftb_quests_i18n(dir, skip_snapshot)?;
+                    println!(
+                        "Extracted {} string(s) from {} file(s) -> {}",
+                        res.keys_extracted, res.files_updated, res.lang_file_written
+                    );
+                    for c in &res.coverage {
+                        println!(
+                            "  Locale {}: {:.1}% ({}/{} translated, {} missing)",
+                            c.locale, c.coverage_pct, c.translated_count, c.total_keys, c.missing_count
+                        );
+                    }
+                }
+            }
+        },
         Commands::Test {
             suite,
             server_jar,

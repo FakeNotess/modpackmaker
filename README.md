@@ -1,151 +1,116 @@
-AI notice: the UI of the program is quite vibecoded, and these docs are AI-generated for the time being.
-
 # Modpack Studio
 
-A native, zero-setup desktop **Modpack IDE, CLI, and MCP Server** for Minecraft modpack creators. Built with **Rust**, **Tauri v2**, **React 19**, **TypeScript**, **Zustand**, and **CodeMirror 6**.
+A native, zero-setup desktop **Modpack Workbench, CLI, and MCP Server** for Minecraft modpack creators. Built with **Rust**, **Tauri v2**, **React 19**, **TypeScript**, **Tailwind CSS v4**, and **Zustand**.
 
-Works directly inside your existing launcher instances (**Prism Launcher**, **MultiMC**, **Modrinth App**, **CurseForge**, **ATLauncher**, **FTB App**, **GDLauncher**, and `.minecraft`) without replacing your launcher, while standardizing on **`packwiz:1.1.0`** manifests so every pack remains Git-friendly and portable.
+Modpack Studio works directly on your existing launcher instances (**Prism Launcher**, **MultiMC**, **Modrinth App**, **CurseForge**, **ATLauncher**, **FTB App**, **GDLauncher**, and `.minecraft`) without replacing your launcher or your code editor, while standardizing on **`packwiz:1.1.0`** manifests so every modpack stays clean, portable, and Git-friendly.
 
 ---
 
 ## Table of Contents
 
-- [Core Features](#core-features)
-- [Dual-Mode Interface & Shortcuts](#dual-mode-interface--shortcuts)
+- [Key Features](#key-features)
+- [Desktop Workbench Overview](#desktop-workbench-overview)
+- [6-Lens Tweaking Workbench](#6-lens-tweaking-workbench)
+- [Automated Diagnostics, Spark Profiling & Crash Forensics](#automated-diagnostics-spark-profiling--crash-forensics)
 - [Zero-Setup Runtime & Packaging](#zero-setup-runtime--packaging)
-- [Manifest Format & Cache Architecture](#manifest-format--cache-architecture)
-- [Modpack Editors & Schema Inspector](#modpack-editors--schema-inspector)
-- [Balance & Damage Workbench](#balance--damage-workbench)
-- [Automated Diagnostics & Two-Tier Crash Forensics](#automated-diagnostics--two-tier-crash-forensics)
 - [CLI Reference](#cli-reference)
 - [MCP Server (AI Agent Integration)](#mcp-server-ai-agent-integration)
 - [Project Structure](#project-structure)
-- [Development & Building Installers](#development--building-installers)
-- [Credits & Licenses](#credits--licenses)
+- [Building Locally & Creating Installers](#building-locally--creating-installers)
+- [Publishing a Public Release](#publishing-a-public-release)
+- [Credits & License](#credits--license)
 
 ---
 
-## Core Features
+## Key Features
 
-- **Dual-Mode UI with State Continuity:** Switch seamlessly between **Easy Mode** (card-based studio) and **Advanced IDE** (VS Code-style workbench) without losing open tabs, unsaved CodeMirror buffers, or running logs.
-- **3 Studio Finishes & Adaptive Density:** `Graphite & Copper` (default dark), `Studio Paper` (light), and `Forest Ink` (deep slate-green), automatically adapting spacing and radii between Studio and IDE density.
+- **Unified 6-Page Desktop Shell:** Focused workspace navigation (`Mods`, `Configs`, `Tweaker`, `Testing & Crashes`, `Backups`, `Export & Tools`) with 3 Studio themes (`Graphite & Copper`, `Studio Paper`, `Forest Ink`), Command Palette (`Ctrl+K`), and keyboard shortcuts (`Ctrl+/`).
+- **Instant External-App Handoff:** One-click header actions open the workspace or jump directly to a file/line in **VS Code**, **Cursor**, **Zed**, **VSCodium**, **Sublime Text**, or **Notepad++**, launch your Minecraft launcher (**Prism**, **Modrinth App**, **CurseForge**), or open **GitHub Desktop**, **Fork**, **Git Bash**, or **Windows Terminal / PowerShell**.
 - **Cross-Platform Mod Management (Modrinth + CurseForge):**
-  - Unified search, version pinning, client/server side tagging, and orphan library pruning.
-  - **Cross-Platform Fallback:** Installing a mod unavailable on Modrinth automatically falls back to CurseForge and places the `.jar` directly into `mods/` (and bundles it into `overrides/mods/` on `.mrpack` export).
-  - **Zero-Key CurseForge Support:** Uses the bundled `packwiz` sidecar when no CurseForge API key is configured. If a mod author disables third-party downloads, Modpack Studio automatically opens the **CurseForge Desktop App** directly to that mod (`curseforge://install?addonId=...`).
-- **Standardized `packwiz:1.1.0` Manifests:** Generates `pack.toml`, SHA-256 `index.toml`, and `mods/*.pw.toml` (`resourcepacks/*.pw.toml`, `shaderpacks/*.pw.toml`) with zero schema drift against external `packwiz` CLI and Prism Launcher. App-specific metadata lives cleanly in `.studio/metadata.json`.
-- **Automatic Pre-Edit Snapshots & Rollback:** Every mod change, config edit, balance patch, or MCP write creates an atomic snapshot under `.studio/snapshots/` with side-by-side file diffs and 1-click rollback.
-- **Version & Loader Migration Assistant:** Audits mod availability for a target Minecraft version and loader, migrating compatible mods, configs, KubeJS scripts, and datapacks into a fresh workspace with `MIGRATION_REPORT.md`.
+  - Parallel Modrinth + CurseForge search with automatic **cross-platform deduplication**.
+  - **Zero-Key CurseForge Support:** Uses the bundled `packwiz` sidecar to search and install CurseForge mods even when no CurseForge API key is configured. If a mod author disables third-party downloads, Modpack Studio opens the **CurseForge Desktop App** directly to that mod (`curseforge://install?addonId=...`).
+  - Client/server side tagging, version pinning, orphan library pruning, **MCreator mod badges**, and worldgen/dimension removal safety guards.
+- **Visual Config Editor + Scope Sync + Keybind Auditor:**
+  - Typed visual controls for TOML, JSON, JSON5, `.properties`, and `options.txt` with inline comments, range/enum constraints, and comment-preserving saves.
+  - Detects world-local `saves/*/serverconfig/*.toml` files and promotes them cleanly to `defaultconfigs/`.
+  - Audits `options.txt` + mod keybinds for conflicts and exports default keybind patches.
+- **Standardized `packwiz:1.1.0` Manifests & Atomic Snapshots:**
+  - Generates standard `pack.toml`, SHA-256 `index.toml`, and `mods/*.pw.toml` with app-specific metadata isolated in `.studio/metadata.json`.
+  - Every automated file mutation creates an atomic pre-edit snapshot under `.studio/snapshots/` with side-by-side diffs and 1-click rollback.
+- **Pre-Publish Compliance & Localization:**
+  - **License & Modrinth Compliance Linter** checks ARR/disallowed third-party distribution mods before `.mrpack` / CurseForge `.zip` / Server Pack export.
+  - **FTB Quests `.snbt` i18n Extractor** extracts hardcoded quest titles, subtitles, and descriptions into `en_us.json` / `en_us.snbt` with locale coverage reporting and missing-key export.
+  - **Version & Loader Migration Assistant** checks mod availability for target MC versions/loaders and generates a migrated workspace with `MIGRATION_REPORT.md`.
 
 ---
 
-## Dual-Mode Interface & Shortcuts
+## Desktop Workbench Overview
 
-### Easy Mode Tabs
-| Tab | Purpose |
+| Page | Capabilities |
 | :--- | :--- |
-| **Installed Content** | Manage installed mods (enable/disable, side, pin, tags, notes) + unified Add Content browser (Modrinth & CurseForge cross-platform install). |
-| **Modpack Editors** | Visual Config Editor, KubeJS & Custom Machinery Builder, Item Obliterator, Game Stages, and Unified CodeMirror 6 Schema Inspector. |
-| **Balance & Damage** | 1-click Headless Stat Dump, OP Weapon/Armor Outlier Audit (Z-score & Netherite baselines), and Damage Type Unifier. |
-| **Testing & Crashes** | Level 1 Crash & Log Forensics GUI (drag-and-drop or workspace crash reports), 1-click Smoke Test, DAG Auto-Bisect, and Diagnostic Suites A–E. |
-| **Backups** | Pre-edit snapshots, side-by-side mod/config diff viewer, and 1-click rollback. |
-| **Export & Tools** | Side-aware `.mrpack`, CurseForge `.zip`, standalone Server Pack export, `MODLIST.md` / `CHANGELOG.md` generators, and Migration Assistant. |
-| **Pack Settings** | Pack metadata (`pack.toml`), version/loader settings, and `index.toml` sync. |
-
-### Advanced IDE Mode
-- **Activity Bar:** Pack Explorer, Search in Files, Search Mods, Installed Mods, Interactive Dependency Graph (React Flow), Git Version Control (system `git` + built-in `libgit2` fallback), Snapshots, and Export/Tools.
-- **Optional Contextual Drawer (`Settings → IDE Contextual Drawer`):** Opens a two-way synced visual form/rule drawer (`150ms` debounced) beside CodeMirror 6 when editing TOML/JSON/JSON5/Properties configs, `item_obliterator.json5`, or KubeJS server scripts. Toggle per-session with `[Split Form]`.
-- **Bottom Workbench Drawer:** `Problems`, `Log / Crash Viewer` (with pinned Tier 1 Culprit Banner and drag-and-drop log import), and `Terminal`.
+| **Mods** | Manage installed mods (enable/disable, side, pin, tags, notes, MCreator badges, dependency drawer), search & install from Modrinth + CurseForge (deduplicated), and manage resource/shader packs. |
+| **Configs** | Visual TOML/JSON/JSON5/Properties editor, workspace text search (`Search Pack Files`), `serverconfig/` → `defaultconfigs/` scope promotion banner, and keybind conflict auditor. |
+| **Tweaker** | 6-lens non-destructive datapack & KubeJS workbench backed by a SHA-256 cached SQLite index of base Minecraft + installed mod JARs. |
+| **Testing & Crashes** | Tier 1 Crash Forensics (drag-and-drop or workspace logs), 1-click Headless Smoke Test, Diagnostic Suites A–E, Isolated Spark + GC Stress Suite over localhost RCON, and DAG Auto-Bisect. |
+| **Backups** | Create snapshots, inspect side-by-side mod & config diffs, and roll back in 1 click. |
+| **Export & Tools** | Pre-Publish Compliance Linter, `.mrpack`, CurseForge `.zip`, and Server Pack export, `MODLIST.md` / `CHANGELOG.md` generators, Pack Settings, Migration Assistant, and FTB Quests i18n Extractor. |
 
 ### Global Keyboard Shortcuts
+
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+K` / `Ctrl+Shift+P` | Open Command Palette |
-| `Ctrl+P` | Quick Open (auto-switches to IDE mode) |
-| `Ctrl+Shift+F` | Global Search in Files (auto-switches to IDE mode) |
-| ``Ctrl+` `` | Toggle Bottom Workbench Drawer (auto-switches to IDE mode) |
-| `Ctrl+B` | Toggle Primary Sidebar (IDE mode) |
-| `Ctrl+S` | Save Active File |
-| `Ctrl+,` | Open App Settings (General, Studio Finish, Java Runtimes, Storage & Cleanup, Credits) |
+| `Ctrl+,` | Open App Settings (General, External Apps, Java Runtimes, Storage & Cleanup, Credits) |
 | `Ctrl+/` | Keyboard Shortcuts Reference |
+
+---
+
+## 6-Lens Tweaking Workbench
+
+Modpack Studio automatically discovers your local base Minecraft client JAR (or fetches Mojang's official `client.jar` with SHA-1 verification into Studio's cache) and indexes `data/minecraft/*`, `assets/minecraft/*`, `mods/*.jar`, cached lockfile JARs, and workspace overrides into a SHA-256 cached SQLite index. All generated patches respect Minecraft **1.20 vs. 1.21+** data layouts (`recipes` vs `recipe`, `loot_tables` vs `loot_table`, `forge:` vs `c:`) via `McDataLayout` and preview unified diffs before writing.
+
+1. **Recipes & Unify:** Browse/search all vanilla & modded recipes, resolve input collisions, unify duplicate ores/ingots (`KubeJS` or `Almost Unified`), replace inputs globally, or ban items (recipes + tags + JEI/EMI hide).
+2. **Tags:** Filter Item, Block, Entity, Biome, and Damage Type tags by namespace, inspect contributing JARs, add/remove entries visually, and write managed datapack overrides.
+3. **Worldgen:** Inspect all `structure_set` and `placed_feature` definitions (ores, trees, dungeons, geodes), detect duplicate salts and crowded spacing, auto-assign unique salts, tune spacing/separation sliders, or disable features.
+4. **Loot Tables:** Browse all Chest, Entity, Gameplay, Archaeology, and Block loot tables (searchable by table ID or dropped item), inspect pools/weights/rolls, and scale or remove drops in 1 click.
+5. **Combat & RPG:** Browse vanilla + modded weapons, tools, and armor (with Netherite baseline stats & optional runtime dump Z-scores), patch stats via `ItemEvents.modification`, browse all `damage_type` entries, and unify overlapping elemental families.
+6. **Raw Datapack:** Filter every indexed `data/` JSON entry by source JAR and category, preview read-only JSON, and 1-click copy as a managed datapack override into your external editor.
+
+---
+
+## Automated Diagnostics, Spark Profiling & Crash Forensics
+
+- **Diagnostic Suites (A–E):**
+  - `lint`: Static pre-flight checks (duplicate mod IDs, missing hard dependencies, client-only mod leaks, JSON/JSON5/TOML/SNBT syntax, `pack_format`, performance mod advisor).
+  - `scripts`: KubeJS log scraper, recipe collision checks, and loot table JSON validation.
+  - `stress`: Tick-lag / MSPT analysis against configurable thresholds (default `50.0ms`).
+  - `parity`: Client vs. server side parity and KubeJS script sync verification.
+  - `bisect`: Dependency-aware DAG binary search (`ModDependencyDag`) with 4 Symptom Oracles (`crash`, `regex`, `mspt`, `id`).
+- **Isolated Spark + GC Stress Suite:** Runs Spark in an isolated headless runner cache (never modifying your pack's `mods/`), sends chunk-generation/entity-stress commands over localhost-only (`127.0.0.1`) RCON with a per-session random password, and reports TPS/MSPT, JVM GC pauses, and top tick hotspots.
+- **Two-Tier Crash Forensics:**
+  - **Tier 1 (GUI + CLI + MCP):** Deterministic Rust engine mapping Mixin conflicts, Watchdog hangs, OOM/native crashes, missing deps, and script errors to exact `.pw.toml` mods and file lines.
+  - **Tier 2 (CLI & MCP):** Token-budgeted deep AI forensics bundle with correlated multi-log timelines, Mixin collision matrices, suspect `.pw.toml` manifests, and ±30-line source slices.
 
 ---
 
 ## Zero-Setup Runtime & Packaging
 
-Modpack Studio ships as a self-contained native installer (Windows NSIS `currentUser` with embedded WebView2 bootstrapper — no UAC prompt; macOS `.dmg`; Linux `.AppImage` / `.deb`).
-
-- **Bundled Sidecars & Resources:**
-  - `packwiz` CLI bundled via Tauri `externalBin` (`src-tauri/binaries/packwiz-<target-triple>`), provisioned automatically by `scripts/fetch-sidecars.mjs`.
-  - Offline KubeJS audit dump script & manifest templates bundled under `src-tauri/resources/templates/`.
-  - Static `git2` (`libgit2`) fallback compiled directly into the Rust core so Git init/status/commit work even when Git is not installed on the system.
-- **Silent On-Demand Provisioning (with live header progress pill):**
-  - **Eclipse Temurin JREs (8 / 17 / 21):** Auto-selected by Minecraft version (`<1.17` → Java 8, `1.17–1.20.4` → Java 17, `>=1.20.5` → Java 21), SHA-256 verified against the Adoptium API, and extracted into `<app_data_dir>/runtimes/temurin-{major}/`.
-  - **Vanilla Server JARs & Loaders:** Resolved from Mojang Piston `version_manifest_v2.json` (SHA-1 verified) and official Fabric / NeoForge / Forge / Quilt server APIs into isolated runners with auto-generated `eula.txt` and fast flat-world `server.properties` (`max-tick-time=-1`).
-  - **Audit Runner Mods:** `kubejs` and required dependencies (`rhino`, `architectury-api`) cached in `<app_data_dir>/cache/audit-mods/` and hardlinked into isolated headless runners without modifying your pack's `mods/`.
-
----
-
-## Manifest Format & Cache Architecture
-
-- **Root Pack Files (`packwiz:1.1.0`):**
-  - `pack.toml` — Pack metadata, `[index]` SHA-256 hash reference, and `[versions]` (`minecraft` + `fabric`/`neoforge`/`forge`/`quilt`).
-  - `index.toml` — SHA-256 index of all `mods/*.pw.toml`, `resourcepacks/*.pw.toml`, and `shaderpacks/*.pw.toml` metafiles.
-  - `mods/<slug>.pw.toml` — Standard `packwiz` mod metadata with download hash and Modrinth/CurseForge update blocks.
-- **Sidecar Directory (`.studio/`):**
-  - `.studio/metadata.json` — Tags, notes, version pins, enabled state, dependency graph links, and audit overrides.
-  - `.studio/snapshots/` — Pre-edit workspace snapshots.
-  - `.studio/dumps/` — Headless gear stat & damage type JSON dumps.
-- **Global SQLite Cache (`cache_index.sqlite`):**
-  - `artifacts` table dual-indexed by `sha1` (Modrinth/CurseForge adoption) and `sha256` (`packwiz` verification), using OS hardlinks with copy fallback across drives.
-  - `mod_packages` table mapping Java package prefixes (`com.author.mod`) to `.pw.toml` mods for `< 5ms` stack-frame crash attribution.
-
----
-
-## Modpack Editors & Schema Inspector
-
-- **Unified Structured Code & Schema Inspector (CodeMirror 6):**
-  - Handles FTB Quests/Chunks/Ranks/Teams (`.snbt`), Heracles/Argonauts/Cadmus/Prometheus/Patchouli (`.json`/`.json5`), FancyMenu & Drippy Loading Screen layouts (`.txt`), KubeJS (`.js`), and TOML/Properties files.
-  - Live syntax & schema diagnostics (SNBT bracket/quote checks, JSON5 validation, FancyMenu block & asset path checks) plus **In-Game Editor** tips and **Open External** actions.
-- **High-ROI Visual Builders:**
-  - **Visual Config Editor:** Auto-typed controls for TOML, JSON, JSON5, `.properties`, and `options.txt` with inline `#`/`//` comment tooltips, parsed `Range` min/max & `Allowed Values` enum constraints, comment/order-preserving saves, and two-way CodeMirror raw view.
-  - **KubeJS & Custom Machinery Builder:** Shaped/shapeless/smelting/remove recipes, `ServerEvents.tags` injectors, and Custom Machinery machine JSON schemas.
-  - **Item Obliterator Builder:** Visual item, `#tag`, and `!modid:*` ban list editor (`config/item_obliterator.json5`).
-  - **Game Stages Builder:** Visual item, recipe, and dimension stage gates (`kubejs/server_scripts/game_stages.js`).
-
----
-
-## Balance & Damage Workbench
-
-- **1-Click Automatic Headless Stat Dump:** Injects `kubejs/server_scripts/__studio_audit_dump.js` into an isolated runner, exports registered weapon/armor stats (`Attack Damage`, `Attack Speed`, `Armor`, `Toughness`, `Knockback Resistance`, `Durability`) to `.studio/dumps/gear_stats.json` and `DamageType` registries to `.studio/dumps/damage_types.json`, and stops cleanly via `server.stop()`.
-- **OP Outlier Audit:** Compares every weapon and armor piece against vanilla Netherite baselines with Z-scores and percentage deltas, generating non-destructive KubeJS `ItemEvents.modification` patches in `kubejs/server_scripts/balance_gear_overrides.js`.
-- **Damage Type Unifier:** Clusters overlapping elemental damage types (`void`, `dark`, `lightning`, `holy`, `fire`, `ice`, `poison`, `magic`) across mods and generates unified `kubejs/data/c/tags/damage_type/<element>.json` tags and optional `EntityEvents.hurt` normalization hooks.
-
----
-
-## Automated Diagnostics & Two-Tier Crash Forensics
-
-### Automated Diagnostic Suites (A–E)
-- **Suite A (`lint`):** Sub-second static pre-flight linter — duplicate mod IDs, missing hard dependencies, client-only mod leak detector (`environment: "client"`, `clientSideOnly = true`, client-only mixins), JSON/JSON5/TOML/SNBT syntax validation, and `pack.mcmeta` `pack_format` verification.
-- **Suite B (`scripts`):** KubeJS startup/server/client log scraper, duplicate crafting/smelting recipe collision detector across JARs/datapacks/KubeJS, and loot table JSON validator.
-- **Suite C (`stress`):** Headless tick-lag / MSPT analysis (avg & p95 MSPT against configurable threshold, default `50.0ms`).
-- **Suite D (`bisect`):** DAG-aware binary search (`ModDependencyDag` parsed from `fabric.mod.json` / `mods.toml` / `neoforge.mods.toml`) supporting 4 **Symptom Oracles**: `crash`, `regex` (custom log pattern), `mspt` (lag threshold), and `id` (missing item/recipe regression).
-- **Suite E (`parity`):** Client vs. server side parity and KubeJS script sync checks.
-
-### Two-Tier Log & Crash Forensics
-- **Tier 1 (Deterministic Engine — GUI + CLI + MCP):** Pure Rust zero-AI analyzer mapping Mixin conflicts (`MixinApplyError` / `MixinTransformerError`), Watchdog tick hangs, OOM/native `hs_err`, missing dependencies, class mismatches, and KubeJS/JSON/SNBT errors to exact `.pw.toml` mods, stack frames, and file lines with 1-click Disable Mod / Open File actions.
-- **Tier 2 (Deep AI Forensics — Headless CLI & MCP Only, No GUI):** Correlated multi-log deduplicated timeline, Mixin collision matrix across installed JARs, suspect `.pw.toml` manifests, ±30-line implicated file slices, ready-to-invoke MCP actions, and token-budget truncation preserving the root exception and Mixin collision matrix.
+- **Native Installers:** Windows NSIS (`.exe`, per-user, embedded WebView2 bootstrapper) & MSI (`.msi`), macOS Apple Silicon & Intel (`.dmg`), and Linux (`.AppImage` & `.deb`).
+- **Bundled `packwiz` Sidecar:** Provisioned via `scripts/fetch-sidecars.mjs` and bundled with Tauri `externalBin`.
+- **On-Demand Provisioning:**
+  - **Eclipse Temurin JREs (8 / 17 / 21):** Auto-selected by Minecraft version and SHA-256 verified against Adoptium.
+  - **Headless Test Runners & Audit Mods:** Cached in `<cache_dir>/modpack-studio/` and hardlinked into isolated runners without polluting your pack's `mods/`.
 
 ---
 
 ## CLI Reference
 
-Run via `modpack` (or `cargo run -p modpack-cli --`):
+Install the standalone `modpack` binary from GitHub Releases (or build with `cargo build --release -p modpack-cli`):
 
 ```bash
-# Workspace & Pack Management
-modpack -C <dir> init --name "My Pack" --mc 1.21.1 --loader fabric
-modpack -C <dir> adopt --name "My Pack" --mc 1.21.1 --loader fabric
+# Workspace & Mod Management
+modpack -C <dir> init --name "My Pack" --mc 1.21.1 --loader neoforge
+modpack -C <dir> adopt --name "My Pack" --mc 1.21.1 --loader neoforge
 modpack -C <dir> search "create" --mc 1.21.1 --loader neoforge
 modpack -C <dir> add sodium --side client [--pin 0.6.0] [--platform curseforge]
 modpack -C <dir> remove sodium
@@ -155,31 +120,37 @@ modpack -C <dir> sync
 modpack -C <dir> prune
 modpack -C <dir> doctor
 
-# Export
-modpack -C <dir> export -o pack.mrpack --format mrpack --side both
+# Config Scopes & Keybinds
+modpack -C <dir> config sync-scopes [--promote --save <world> --file <name.toml>]
+modpack -C <dir> config audit-keybinds
+
+# 6-Lens Tweaking Workbench
+modpack -C <dir> tweak scan
+modpack -C <dir> tweak unify tin --canonical-mod mekanism --mode kubejs
+modpack -C <dir> tweak worldgen
+modpack -C <dir> tweak loot minecraft:diamond
+modpack -C <dir> tweak rpg
+
+# Export & Pre-Publish Compliance
+modpack -C <dir> export -o pack.mrpack --format mrpack --side both --check-compliance
 modpack -C <dir> export -o pack.zip --format curseforge --side both
 modpack -C <dir> export -o server-pack/ --format server
 
-# Snapshots & Rollback
-modpack -C <dir> snapshot create "before-balance"
-modpack -C <dir> snapshot list
-modpack -C <dir> rollback <snapshot-id>
+# FTB Quests Localization & Localhost RCON
+modpack -C <dir> quests extract-i18n [--dry-run]
+modpack -C <dir> rcon reload [--port 25575] [--password <pw>]
+modpack -C <dir> rcon send "tps"
 
-# Automated Diagnostics & Symptom Bisection
-modpack -C <dir> test lint
-modpack -C <dir> test scripts
-modpack -C <dir> test stress --mspt-threshold 50
-modpack -C <dir> test parity
-modpack -C <dir> test all
-modpack -C <dir> bisect --oracle crash
-modpack -C <dir> bisect --oracle regex --pattern "Exception ticking world"
-modpack -C <dir> bisect --oracle mspt --max-mspt 45
-
-# Two-Tier Log & Crash Forensics
+# Automated Testing, Bisection & Forensics
+modpack -C <dir> test lint|scripts|stress|parity|all [--mspt-threshold 50]
+modpack -C <dir> bisect --oracle crash|regex|mspt|id
 modpack -C <dir> forensics parse [path/to/crash.txt]
 modpack -C <dir> forensics ai-bundle [path/to/crash.txt] --max-tokens 6000
 
-# Model Context Protocol (MCP) Stdio Server
+# Snapshots, Rollback & MCP Server
+modpack -C <dir> snapshot create "before-tweaks"
+modpack -C <dir> snapshot list
+modpack -C <dir> rollback <snapshot-id>
 modpack -C <dir> mcp
 ```
 
@@ -187,31 +158,35 @@ modpack -C <dir> mcp
 
 ## MCP Server (AI Agent Integration)
 
-Expose Modpack Studio to AI coding agents (Claude Desktop, Cursor, Antigravity, etc.) over stdio JSON-RPC 2.0:
+Connect Modpack Studio to AI coding assistants over stdio JSON-RPC 2.0:
 
 ```json
 {
   "mcpServers": {
     "modpack-studio": {
       "command": "modpack",
-      "args": ["-C", "C:/path/to/your/modpack", "mcp"]
+      "args": ["-C", "/path/to/your/modpack", "mcp"]
     }
   }
 }
 ```
 
-### Exposed MCP Tools
+### Exposed MCP Tools (12)
+
 | Tool | Description |
 | :--- | :--- |
 | `pack_inspect` | Read `pack.toml`, `index.toml`, hard-dependency DAG, active mods, and diagnostics. |
-| `mod_manage` | Search Modrinth/CurseForge, add/remove/pin/toggle/side mods, and run `packwiz`-compatible updates. |
-| `config_patch` | List, read, or patch typed keys in TOML/JSON/JSON5/Properties files with automatic pre-edit snapshots. |
-| `audit_run` | Run balance audit scan (or headless stat dump when `headless: true`) returning OP outliers & damage overlaps. |
-| `bisect_crash` | Run headless smoke test (`mode: "smoke"`) or DAG-aware crash bisection (`mode: "bisect"`). |
+| `mod_manage` | Search Modrinth/CurseForge (deduplicated), add/remove/pin/toggle/side mods, and update. |
+| `config_patch` | List/read/patch typed config keys, sync `serverconfig` scopes, or audit keybinds. |
+| `publish_lint` | Run Pre-Publish License & Modrinth Compliance Linter before exporting. |
+| `tweaker_run` | Scan all 6 Tweaking Workbench lenses or write non-destructive KubeJS/datapack patches. |
+| `bisect_crash` | Run headless smoke tests or DAG-aware automated crash bisection. |
 | `snapshot_rollback` | List or restore pre-edit snapshots. |
-| `diagnostics_run` | Run Diagnostic Suites (`lint`, `scripts`, `stress`, `parity`, `all`) with structured issue attribution. |
+| `diagnostics_run` | Run Diagnostic Suites (`lint`, `scripts`, `stress`, `parity`, `all`). |
 | `forensics_parse_log` | Tier 1 deterministic crash/log culprit attribution. |
-| `forensics_analyze_deep` | Tier 2 deep correlated timeline, Mixin collision matrix, `.pw.toml` manifests, and ±30-line code slices. |
+| `forensics_analyze_deep` | Tier 2 deep correlated timeline, Mixin collision matrix, and sliced code context. |
+| `rcon_command` | Send `/reload` or console commands strictly to a local `127.0.0.1` server over RCON. |
+| `quests_extract_i18n` | Preview or extract hardcoded FTB Quests `.snbt` strings into `en_us.json` / `en_us.snbt`. |
 
 ---
 
@@ -222,77 +197,101 @@ modpackmaker/
 ├── core/                   # Shared Rust core library (`modpack-core`)
 │   └── src/
 │       ├── manifest.rs     # packwiz:1.1.0 pack.toml, index.toml, *.pw.toml, .studio/metadata.json
-│       ├── cache_db.rs     # SQLite dual-hash (sha1 + sha256) cache & mod_packages reverse index
-│       ├── sync.rs         # Modrinth/CurseForge install, sync, hardlink cache, side/pin management
+│       ├── cache_db.rs     # SQLite dual-hash (sha1 + sha256) cache, jar_index & mod_packages tables
+│       ├── jar_index.rs    # Base Minecraft + mod JAR indexer & McDataLayout (1.20 vs 1.21+)
+│       ├── tweaker.rs      # 6-lens Tweaking Workbench scanner & non-destructive patch generators
+│       ├── patch_writer.rs # Managed datapack & KubeJS diff previewer with snapshot-before-mutate
+│       ├── curseforge.rs   # CurseForge API client, packwiz zero-key search & cross-platform dedup
+│       ├── modrinth.rs     # Modrinth API client
+│       ├── sync.rs         # Mod install, sync, hardlink cache, worldgen removal guard, side/pin
 │       ├── adopt.rs        # Non-destructive SHA-1 + SHA-256 instance adoption
-│       ├── export.rs       # .mrpack (with cross-platform overrides), CurseForge .zip, server packs
-│       ├── config_editor.rs# Comment/order-preserving TOML/JSON5/Properties parser & constraint extractor
-│       ├── balance.rs      # Headless stat dump, Z-score OP outlier audit, Damage Type Unifier
-│       ├── bisect.rs       # ModDependencyDag + Symptom Oracle binary search engine
-│       ├── diagnostics_suite.rs # Automated Diagnostic Suites A-E (lint, scripts, stress, parity)
+│       ├── export.rs       # Compliance linter, .mrpack, CurseForge .zip, server packs, modlist/changelog
+│       ├── config_editor.rs# Comment-preserving config editor, scope sync & keybind conflict auditor
+│       ├── external_apps.rs# Cross-platform editor, launcher, Git/terminal & URL launcher
+│       ├── ftb_quests_i18n.rs # FTB Quests .snbt i18n extractor & translation coverage matrix
+│       ├── rcon.rs         # Localhost-only (127.0.0.1) Source RCON client
+│       ├── diagnostics_suite.rs # Diagnostic Suites A–E, MCreator detector & Spark + GC stress suite
+│       ├── bisect.rs       # ModDependencyDag + 4 Symptom Oracle binary search engine
 │       ├── forensics.rs    # Tier 1 deterministic & Tier 2 AI-bundled log/crash forensics
-│       ├── server_runner.rs# Mojang Piston, Fabric/NeoForge/Forge/Quilt, and audit-mod provisioners
+│       ├── server_runner.rs# Mojang Piston, Fabric/NeoForge/Forge/Quilt & isolated runner provisioner
 │       ├── java.rs         # Auto-detection & SHA-256 verified Temurin JRE 8/17/21 provisioner
-│       ├── git.rs          # System Git with static libgit2 (`git2`) fallback
 │       ├── snapshot.rs     # Atomic pre-edit `.studio/snapshots/` & side-by-side diff/rollback
-│       └── mcp.rs          # JSON-RPC 2.0 stdio MCP server (9 tools)
+│       └── mcp.rs          # JSON-RPC 2.0 stdio MCP server (12 tools)
 ├── cli/                    # Standalone `modpack` CLI binary (`modpack-cli`)
-├── src-tauri/              # Tauri v2 desktop shell, sidecars, capabilities, installer config
-│   ├── binaries/           # Bundled `packwiz-<target-triple>` sidecars (via `scripts/fetch-sidecars.mjs`)
-│   └── resources/          # Bundled offline KubeJS dump script & pack.toml templates
+├── src-tauri/              # Tauri v2 desktop shell, sidecars, capabilities & installer config
 ├── scripts/                # Build helper scripts (`fetch-sidecars.mjs`)
-└── src/                    # React 19 + TypeScript + Tailwind v4 + CodeMirror 6 + Zustand UI
-    ├── store/              # Persisted UI preferences (`useUiPreferencesStore.ts`)
-    └── components/         # ModpackEditors, ConfigEditor, ContextualDrawer, BalanceWorkbench,
-                            # Tier1CrashForensicsCard, TestingAutomationPanel, BottomPanel, SettingsModal
+└── src/                    # React 19 + TypeScript + Tailwind v4 + Zustand desktop UI
+    ├── pages/              # Welcome, Mods, Configs, Tweaker, Testing, Backups, Export
+    └── components/         # ConfigEditor, ConfigScopeBanner, SparkProfileView, QuestI18nPanel,
+                            # Tier1CrashForensicsCard, TestingAutomationPanel, SettingsModal, etc.
 ```
 
 ---
 
-## Development & Building Installers
+## Building Locally & Creating Installers
 
 ### Prerequisites
-- **Node.js 20+**
-- **Rust 1.85+** (MSVC toolchain on Windows)
-- **Go 1.22+** (optional — used by `npm run fetch-sidecars` to build the bundled `packwiz` sidecar binary if no prebuilt release asset is found)
 
-### Commands
+- **Node.js 20+** and `npm`
+- **Rust (stable)** with `cargo` and `clippy`
+- **Go 1.23+** (optional; only needed if `packwiz` release download falls back to source build)
+- **Linux only:** `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`
 
-```powershell
-# 1. Install frontend dependencies
+### Run in Development
+
+```bash
 npm install
-
-# 2. Provision bundled `packwiz` sidecar binary for your platform
 npm run fetch-sidecars
-
-# 3. Launch desktop app in dev mode
 npm run tauri dev
-
-# 4. Build single-click production installer (.exe NSIS / .dmg / .AppImage / .deb)
-npm run tauri build
 ```
 
-### Verification
+### Build Native Installers & Release CLI
 
-```powershell
-# Frontend typecheck & production bundle
-npm run build
+```bash
+# Provision bundled packwiz sidecar (use --strict to fail if unavailable)
+node scripts/fetch-sidecars.mjs --strict
 
-# Rust tests & strict lints
+# Build desktop installers for the current OS:
+#   Windows -> src-tauri/target/release/bundle/nsis/*.exe & msi/*.msi
+#   macOS   -> src-tauri/target/release/bundle/dmg/*.dmg
+#   Linux   -> src-tauri/target/release/bundle/appimage/*.AppImage & deb/*.deb
+npm run tauri build
+
+# Build standalone `modpack` CLI binary:
+cargo build --release -p modpack-cli
+```
+
+### Verification Commands
+
+```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+npm run build
 ```
 
 ---
 
-## Credits & Licenses
+## Publishing a Public Release
 
-Modpack Studio builds on open-source tools and ecosystem standards:
-- **[packwiz](https://github.com/packwiz/packwiz)** (MIT) — Modpack manifest format & bundled CLI sidecar
-- **[Eclipse Adoptium (Temurin)](https://adoptium.net/)** (GPL-2.0 w/ CPE) — Managed Java 8/17/21 JRE runtimes
-- **[Modrinth](https://modrinth.com/)** & **[CurseForge](https://www.curseforge.com/)** — Mod/asset APIs
-- **[Fabric](https://fabricmc.net/)**, **[NeoForge](https://neoforged.net/)**, **[Forge](https://minecraftforge.net/)**, & **[Quilt](https://quiltmc.org/)** — Mod loaders & server metadata APIs
-- **[KubeJS](https://kubejs.com/)** (LGPL-3.0) — Server scripting, balance overrides, and headless stat dump harness
-- **[Tauri v2](https://tauri.app/)** (MIT / Apache-2.0), **[CodeMirror 6](https://codemirror.net/)** (MIT), **[React Flow](https://reactflow.dev/)** (MIT), **[SQLite](https://www.sqlite.org/)**, **[libgit2](https://libgit2.org/)**, **React**, **Zustand**, **Tailwind CSS**, and **Lucide Icons**
+Modpack Studio includes automated GitHub Actions workflows in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+To publish a release:
+
+1. Ensure `version` matches across `Cargo.toml`, `package.json`, and `src-tauri/tauri.conf.json`, and update `CHANGELOG.md`.
+2. Merge your release branch into `main`.
+3. Tag and push:
+   ```bash
+   git tag v1.0.0
+   git push origin main --tags
+   ```
+4. GitHub Actions automatically runs tests & clippy, builds Windows (`.exe` NSIS + `.msi`), macOS (Apple Silicon & Intel `.dmg`), Linux (`.AppImage` + `.deb`), and standalone `modpack` CLI archives, and attaches them to a draft GitHub Release ready to publish.
+
+---
+
+## Credits & License
+
+Modpack Studio builds on open-source tools from the Minecraft modding and developer ecosystems: **packwiz** (MIT), **Eclipse Adoptium / Temurin** (GPL-2.0 w/ CPE), **Modrinth & CurseForge**, **Fabric / NeoForge / Forge / Quilt**, **KubeJS** (LGPL-3.0), **Spark** (MIT), **Tauri v2** (MIT / Apache-2.0), **SQLite / rusqlite**, and **React / Zustand / Tailwind CSS / Lucide**.
+
+Licensed under the [MIT License](LICENSE).
 
 *Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.*

@@ -157,6 +157,10 @@ pub struct StudioModMeta {
     pub sha512: Option<String>,
     #[serde(default)]
     pub required_by: Vec<String>,
+    #[serde(default)]
+    pub license_id: Option<String>,
+    #[serde(default)]
+    pub allow_mod_distribution: Option<bool>,
 }
 
 impl StudioMetadata {
@@ -547,6 +551,8 @@ impl PackManifest {
                     sha256: None,
                     sha512: None,
                     required_by: Vec::new(),
+                    license_id: None,
+                    allow_mod_distribution: None,
                 });
             entry.name = m.name.clone();
             entry.platform = m.platform;
@@ -794,6 +800,8 @@ impl PackLock {
                     sha256: m.sha256.clone(),
                     sha512: m.sha512.clone(),
                     required_by: m.required_by.clone(),
+                    license_id: None,
+                    allow_mod_distribution: None,
                 });
             meta.name = m.name.clone();
             meta.platform = m.platform;

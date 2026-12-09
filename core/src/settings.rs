@@ -14,10 +14,28 @@ pub struct AppSettings {
     pub default_side: Side,
     #[serde(default = "default_font_size")]
     pub editor_font_size: u8,
+    #[serde(default = "default_auto")]
+    pub preferred_editor: String,
+    #[serde(default = "default_auto")]
+    pub preferred_launcher: String,
+    #[serde(default = "default_auto")]
+    pub preferred_git_client: String,
+    #[serde(default = "default_rcon_port")]
+    pub rcon_port: u16,
+    #[serde(default)]
+    pub rcon_password: String,
 }
 
 fn default_font_size() -> u8 {
     12
+}
+
+fn default_auto() -> String {
+    "auto".to_string()
+}
+
+fn default_rcon_port() -> u16 {
+    25575
 }
 
 impl Default for AppSettings {
@@ -26,6 +44,11 @@ impl Default for AppSettings {
             curseforge_api_key: String::new(),
             default_side: Side::Both,
             editor_font_size: default_font_size(),
+            preferred_editor: default_auto(),
+            preferred_launcher: default_auto(),
+            preferred_git_client: default_auto(),
+            rcon_port: default_rcon_port(),
+            rcon_password: String::new(),
         }
     }
 }

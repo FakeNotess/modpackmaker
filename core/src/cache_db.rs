@@ -66,10 +66,201 @@ impl CacheIndex {
                 mod_slug TEXT NOT NULL,
                 mod_name TEXT NOT NULL,
                 pw_toml_path TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS mod_licenses (
+                project_id TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                license_id TEXT,
+                allow_mod_distribution INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS jar_index_meta (
+                sha256 TEXT PRIMARY KEY,
+                mc_format TEXT NOT NULL,
+                indexed_epoch INTEGER NOT NULL,
+                is_mcreator INTEGER NOT NULL DEFAULT 0,
+                mod_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS jar_data_entries (
+                sha256 TEXT NOT NULL,
+                category TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                summary_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_jar_data_sha_cat ON jar_data_entries(sha256, category);
+            CREATE INDEX IF NOT EXISTS idx_jar_data_cat_res ON jar_data_entries(category, resource_id);",
         )
         .map_err(|e| crate::error::CoreError::Other(format!("SQLite init error: {e}")))?;
         Ok(Self { conn, db_path })
+    }
+
+    /// Cache license SPDX ID and CurseForge distribution permission for a project.
+    pub fn record_license_meta(
+        &self,
+        project_id: &str,
+        platform: &str,
+        license_id: Option<&str>,
+        allow_mod_distribution: Option<bool>,
+    ) -> Result<()> {
+        let allow_int = allow_mod_distribution.map(|b| if b { 1i64 } else { 0i64 });
+        self.conn
+            .execute(
+                "INSERT INTO mod_licenses (project_id, platform, license_id, allow_mod_distribution)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   platform = excluded.platform,
+                   license_id = COALESCE(excluded.license_id, mod_licenses.license_id),
+                   allow_mod_distribution = COALESCE(excluded.allow_mod_distribution, mod_licenses.allow_mod_distribution)",
+                params![project_id, platform, license_id, allow_int],
+            )
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite license write error: {e}")))?;
+        Ok(())
+    }
+
+    /// Look up cached `(license_id, allow_mod_distribution)` for `project_id`.
+    pub fn get_license_meta(&self, project_id: &str) -> Option<(Option<String>, Option<bool>)> {
+        self.conn
+            .query_row(
+                "SELECT license_id, allow_mod_distribution FROM mod_licenses WHERE project_id = ?1",
+                params![project_id],
+                |row| {
+                    let lic: Option<String> = row.get(0)?;
+                    let allow: Option<i64> = row.get(1)?;
+                    Ok((lic, allow.map(|v| v != 0)))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// True when `sha256` already has a completed entry in `jar_index_meta`.
+    pub fn is_jar_indexed(&self, sha256: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM jar_index_meta WHERE sha256 = ?1",
+                params![sha256],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Store JAR index metadata and all extracted data entries for `sha256` atomically.
+    pub fn save_jar_index(
+        &self,
+        sha256: &str,
+        mc_format: &str,
+        is_mcreator: bool,
+        mod_id: &str,
+        entries: &[(String, String, String, String)], // (category, resource_id, rel_path, summary_json)
+    ) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite tx error: {e}")))?;
+        tx.execute(
+            "DELETE FROM jar_data_entries WHERE sha256 = ?1",
+            params![sha256],
+        )
+        .map_err(|e| crate::error::CoreError::Other(format!("SQLite delete error: {e}")))?;
+        tx.execute(
+            "INSERT INTO jar_index_meta (sha256, mc_format, indexed_epoch, is_mcreator, mod_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(sha256) DO UPDATE SET
+               mc_format = excluded.mc_format,
+               indexed_epoch = excluded.indexed_epoch,
+               is_mcreator = excluded.is_mcreator,
+               mod_id = excluded.mod_id",
+            params![
+                sha256,
+                mc_format,
+                now,
+                if is_mcreator { 1i64 } else { 0i64 },
+                mod_id
+            ],
+        )
+        .map_err(|e| crate::error::CoreError::Other(format!("SQLite meta insert error: {e}")))?;
+
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO jar_data_entries (sha256, category, resource_id, rel_path, summary_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| crate::error::CoreError::Other(format!("SQLite prep error: {e}")))?;
+            for (cat, res_id, rel_path, summary) in entries {
+                stmt.execute(params![sha256, cat, res_id, rel_path, summary])
+                    .map_err(|e| crate::error::CoreError::Other(format!("SQLite row error: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| crate::error::CoreError::Other(format!("SQLite commit error: {e}")))?;
+        Ok(())
+    }
+
+    /// Load indexed `(category, resource_id, rel_path, summary_json)` rows for a cached JAR `sha256`.
+    pub fn load_jar_entries(
+        &self,
+        sha256: &str,
+        category_filter: Option<&str>,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        let mut out = Vec::new();
+        if let Some(cat) = category_filter {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT category, resource_id, rel_path, summary_json
+                     FROM jar_data_entries
+                     WHERE sha256 = ?1 AND category = ?2",
+                )
+                .map_err(|e| crate::error::CoreError::Other(format!("SQLite query error: {e}")))?;
+            let rows = stmt
+                .query_map(params![sha256, cat], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|e| crate::error::CoreError::Other(format!("SQLite map error: {e}")))?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT category, resource_id, rel_path, summary_json
+                     FROM jar_data_entries
+                     WHERE sha256 = ?1",
+                )
+                .map_err(|e| crate::error::CoreError::Other(format!("SQLite query error: {e}")))?;
+            let rows = stmt
+                .query_map(params![sha256], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|e| crate::error::CoreError::Other(format!("SQLite map error: {e}")))?;
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load cached `mod_id` from `jar_index_meta`.
+    pub fn get_jar_mod_id(&self, sha256: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT mod_id FROM jar_index_meta WHERE sha256 = ?1",
+                params![sha256],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn record_artifact(

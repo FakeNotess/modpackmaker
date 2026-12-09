@@ -26,6 +26,8 @@ interface ModDetailsDrawerProps {
   project: ProjectInfo | null;
   mcVersion: string;
   loader: string;
+  dependsOn?: string[];
+  requiredBy?: string[];
   onClose: () => void;
   onInstallVersion: (slug: string, versionNumber: string | null) => void;
 }
@@ -34,6 +36,8 @@ export function ModDetailsDrawer({
   project,
   mcVersion,
   loader,
+  dependsOn = [],
+  requiredBy = [],
   onClose,
   onInstallVersion,
 }: ModDetailsDrawerProps) {
@@ -91,15 +95,16 @@ export function ModDetailsDrawer({
                 <span className="px-1.5 py-0.5 rounded bg-[var(--surface-2)] uppercase text-[10px]">
                   {project.platform}
                 </span>
-                <a
-                  href={project.url}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => {
+                    void invoke("open_external_url_cmd", { url: project.url });
+                  }}
                   className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
                 >
                   <span>Project Page</span>
                   <ExternalLink className="w-3 h-3" />
-                </a>
+                </button>
               </div>
             </div>
           </div>
@@ -113,8 +118,50 @@ export function ModDetailsDrawer({
           </button>
         </div>
 
-        <div className="p-4 border-b border-[var(--border)] text-xs text-[var(--ink-2)] leading-relaxed">
-          {project.summary}
+        <div className="p-4 border-b border-[var(--border)] text-xs text-[var(--ink-2)] leading-relaxed space-y-2.5">
+          {project.summary && <p>{project.summary}</p>}
+          {(dependsOn.length > 0 || requiredBy.length > 0) && (
+            <div className="grid grid-cols-1 gap-2 pt-1 border-t border-[var(--border)]/60">
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-[var(--faint)] mb-1">
+                  Depends on ({dependsOn.length})
+                </div>
+                {dependsOn.length === 0 ? (
+                  <span className="text-[11px] text-[var(--faint)]">None</span>
+                ) : (
+                  <div className="flex flex-wrap gap-1">
+                    {dependsOn.map((dep) => (
+                      <span
+                        key={dep}
+                        className="px-1.5 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] font-mono text-[10px] text-[var(--ink-2)]"
+                      >
+                        {dep}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-[var(--faint)] mb-1">
+                  Required by ({requiredBy.length})
+                </div>
+                {requiredBy.length === 0 ? (
+                  <span className="text-[11px] text-[var(--faint)]">Root mod (no dependents)</span>
+                ) : (
+                  <div className="flex flex-wrap gap-1">
+                    {requiredBy.map((req) => (
+                      <span
+                        key={req}
+                        className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] border border-[var(--accent-line)] font-mono text-[10px] text-[var(--accent)]"
+                      >
+                        {req}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-auto p-4 space-y-2">

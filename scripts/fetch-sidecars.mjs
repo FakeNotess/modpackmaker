@@ -31,7 +31,7 @@ async function fetchFromGitHub(target, destPath) {
   // Check latest GitHub release assets for packwiz
   const apiUrl = "https://api.github.com/repos/packwiz/packwiz/releases/latest";
   const res = await fetch(apiUrl, {
-    headers: { "User-Agent": "ModpackStudio-Build/0.1.0" },
+    headers: { "User-Agent": "ModpackStudio-Build/1.0.0" },
   });
   if (!res.ok) return false;
   const release = await res.json();
@@ -43,7 +43,7 @@ async function fetchFromGitHub(target, destPath) {
   if (!match || !match.browser_download_url) return false;
 
   const dl = await fetch(match.browser_download_url, {
-    headers: { "User-Agent": "ModpackStudio-Build/0.1.0" },
+    headers: { "User-Agent": "ModpackStudio-Build/1.0.0" },
   });
   if (!dl.ok) return false;
   const buf = Buffer.from(await dl.arrayBuffer());
@@ -108,6 +108,13 @@ async function ensureTarget(target) {
     return;
   }
 
+  if (strictFlag) {
+    console.error(
+      `[sidecar] Error: Could not download or build packwiz for ${target.triple} (--strict mode).`
+    );
+    process.exit(1);
+  }
+
   // Fallback stub so local dev/test builds never block when offline without Go
   console.warn(
     `[sidecar] Warning: Could not download or build packwiz for ${target.triple}. ` +
@@ -117,6 +124,7 @@ async function ensureTarget(target) {
 }
 
 const allFlag = process.argv.includes("--all");
+const strictFlag = process.argv.includes("--strict");
 const targets = allFlag ? Object.values(TARGET_MAP) : [hostTarget()];
 
 for (const t of targets) {

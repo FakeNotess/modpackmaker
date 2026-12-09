@@ -710,3 +710,112 @@ pub async fn ensure_kubejs_in_runner_mods(
 
     Ok(())
 }
+
+/// Ensures Spark profiler is present inside the isolated `runner_mods_dir` using the global
+/// `<app_data_dir>/cache/audit-mods/` cache (hardlinked only into the runner — never into user `mods/`).
+pub async fn ensure_spark_in_runner_mods(
+    runner_mods_dir: &Path,
+    mc_version: &str,
+    loader: ModLoader,
+) -> Result<()> {
+    let has_spark = fs::read_dir(runner_mods_dir)
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                n.contains("spark") && n.ends_with(".jar")
+            })
+        })
+        .unwrap_or(false);
+    if has_spark {
+        return Ok(());
+    }
+
+    let safe_mc: String = mc_version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let spark_cache_dir = cache_root_dir()
+        .join("audit-mods")
+        .join(format!("{safe_mc}-{loader}-spark"));
+    if spark_cache_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&spark_cache_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("jar") {
+                    let dest = runner_mods_dir.join(entry.file_name());
+                    if !dest.is_file() && fs::hard_link(&p, &dest).is_err() {
+                        let _ = fs::copy(&p, &dest);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let _ = fs::create_dir_all(&spark_cache_dir);
+
+    let client = ModrinthClient::new();
+    let versions = client
+        .get_versions("spark", Some(mc_version), Some(loader))
+        .await
+        .unwrap_or_default();
+    let Some(ver) = versions.first() else {
+        return Err(CoreError::Other(format!(
+            "No Spark release found on Modrinth for MC {mc_version} ({loader})."
+        )));
+    };
+    if let Some(file) = ver.files.iter().find(|f| f.primary).or_else(|| ver.files.first()) {
+        let cached = spark_cache_dir.join(&file.filename);
+        if !cached.is_file() {
+            let http = reqwest::Client::builder()
+                .user_agent("ModpackStudio/0.1.0")
+                .build()?;
+            let bytes = http
+                .get(&file.url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            fs::write(&cached, bytes)?;
+        }
+        let dest = runner_mods_dir.join(&file.filename);
+        if !dest.is_file() && fs::hard_link(&cached, &dest).is_err() {
+            let _ = fs::copy(&cached, &dest);
+        }
+    }
+    Ok(())
+}
+
+/// Return version-appropriate JVM GC logging flags (`-Xlog:gc*` on Java 17/21, `-XX:+PrintGCDetails` on Java 8).
+pub fn gc_logging_jvm_args(java_major: u32) -> Vec<String> {
+    if java_major >= 9 {
+        vec!["-Xlog:gc*:file=gc.log:time,uptime,level,tags".to_string()]
+    } else {
+        vec![
+            "-XX:+PrintGCDetails".to_string(),
+            "-Xloggc:gc.log".to_string(),
+        ]
+    }
+}
+
+/// Write localhost-only `server.properties` enabling ephemeral RCON for isolated stress runs.
+pub fn write_stress_server_properties(
+    runner_dir: &Path,
+    rcon_port: u16,
+    rcon_password: &str,
+) -> Result<()> {
+    let props = format!(
+        "server-ip=127.0.0.1\n\
+         online-mode=false\n\
+         enable-rcon=true\n\
+         rcon.port={rcon_port}\n\
+         rcon.password={rcon_password}\n\
+         max-tick-time=120000\n\
+         spawn-protection=0\n\
+         view-distance=6\n\
+         level-name=world\n"
+    );
+    fs::write(runner_dir.join("server.properties"), props)?;
+    Ok(())
+}

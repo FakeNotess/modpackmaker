@@ -7,14 +7,9 @@ interface ShortcutsModalProps {
 
 const SHORTCUTS: [string, string][] = [
   ["Ctrl + K  /  Ctrl + Shift + P", "Open Command Palette"],
-  ["Ctrl + P", "Quick Open File (Go to File in Workspace)"],
-  ["Ctrl + Shift + F", "Search across all configs, KubeJS & pack.toml"],
-  ["Ctrl + `", "Toggle Integrated Terminal"],
-  ["Ctrl + B", "Toggle IDE Sidebar"],
+  ["Ctrl + 1 … 6", "Switch Studio Pages (Mods → Export)"],
   ["Ctrl + ,", "Open Application Settings"],
   ["Ctrl + /", "Show Keyboard Shortcuts Cheat Sheet"],
-  ["Ctrl + S", "Save active file in Code / Config Editor"],
-  ["↑ / ↓", "Navigate Command Palette or Terminal history"],
   ["Esc", "Close active modal, drawer, or Command Palette"],
 ];
 
