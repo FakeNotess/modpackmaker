@@ -7,6 +7,7 @@ pub mod curseforge;
 pub mod diagnostics_suite;
 pub mod error;
 pub mod export;
+pub mod external_apps;
 pub mod forensics;
 pub mod git_init;
 pub mod import;
