@@ -258,6 +258,44 @@ fn pick_version<'a>(
     versions.first()
 }
 
+/// Check whether removing `id_or_slug` would remove a mod whose JAR contains `worldgen/` or
+/// `dimension/` data entries (warning that existing saves may fail with datapack errors).
+pub fn check_mod_removal_warnings(workspace_dir: &Path, id_or_slug: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Ok(manifest) = PackManifest::load(workspace_dir) else {
+        return warnings;
+    };
+    let Ok(lock) = PackLock::load_or_empty(workspace_dir, &manifest.mc_version, manifest.loader)
+    else {
+        return warnings;
+    };
+    let mods_dir = workspace_dir.join("mods");
+    for m in lock
+        .locked_mods
+        .iter()
+        .filter(|m| m.project_id == id_or_slug || m.slug == id_or_slug)
+    {
+        let jar = mods_dir.join(&m.filename);
+        let disabled = mods_dir.join(format!("{}.disabled", m.filename));
+        let target = if jar.is_file() {
+            Some(jar)
+        } else if disabled.is_file() {
+            Some(disabled)
+        } else {
+            None
+        };
+        if let Some(p) = target {
+            if crate::jar_index::jar_contains_worldgen_or_dimension(&p) {
+                warnings.push(format!(
+                    "`{}` ({}) contains worldgen/dimension data. Existing test worlds may fail to load with \"errors in currently selected datapacks\" if you remove it.",
+                    m.name, m.filename
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// Remove a mod from `pack.toml`, `pack.lock`, and `<workspace>/mods/`.
 pub fn remove_mod(workspace_dir: &Path, id_or_slug: &str) -> Result<bool> {
     let mut manifest = PackManifest::load(workspace_dir)?;

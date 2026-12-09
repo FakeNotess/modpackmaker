@@ -19,6 +19,7 @@ use modpack_core::sync::{
     add_curseforge_mod, add_modrinth_mod, prune_orphan_mods, remove_mod, sync_mods_dir, toggle_mod,
     update_all_mods,
 };
+use modpack_core::tweaker::{scan_tweaker_workbench, tweak_unify_material};
 use modpack_core::workspace::detect_launcher_instances;
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,11 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Tweaking Workbench CLI (`scan`, `unify`, `worldgen`, `loot`, `rpg`)
+    Tweak {
+        #[command(subcommand)]
+        action: TweakAction,
+    },
     /// Run automated diagnostic suites (`lint`, `scripts`, `stress`, `parity`, `all`) or a headless server smoke test
     Test {
         /// Diagnostic suite name: lint | scripts | stress | parity | all
@@ -156,6 +162,26 @@ enum Commands {
     Rollback { snapshot_id: String },
     /// Check workspace health and list detected launcher instances
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum TweakAction {
+    /// Scan all 6 Tweaking Workbench lenses via SHA-256 cached JAR index
+    Scan,
+    /// Generate material unification script or Almost Unified config
+    Unify {
+        material: String,
+        #[arg(long)]
+        canonical_mod: String,
+        #[arg(long, default_value = "kubejs")]
+        mode: String,
+    },
+    /// Inspect worldgen structure_set salt collisions & placed ore features
+    Worldgen,
+    /// Reverse-lookup an item ID across all indexed loot tables
+    Loot { item_id: String },
+    /// Inspect RPG gear outliers and elemental damage type overlaps
+    Rpg,
 }
 
 #[derive(Subcommand)]
@@ -387,6 +413,94 @@ async fn run(command: Commands, dir: &Path) -> Result<(), Box<dyn std::error::Er
                 for c in &report.conflicts {
                     let names: Vec<&str> = c.bindings.iter().map(|b| b.action_id.as_str()).collect();
                     println!("  CONFLICT [{}]: {}", c.combo, names.join(", "));
+                }
+            }
+        },
+        Commands::Tweak { action } => match action {
+            TweakAction::Scan => {
+                let r = scan_tweaker_workbench(dir)?;
+                println!(
+                    "JAR Index ({} jars, {} cache hits, {} overrides, MC {} / {}):",
+                    r.scanned_jars,
+                    r.cache_hits,
+                    r.override_entries,
+                    r.layout.mc_version,
+                    r.layout.common_tag_ns
+                );
+                println!(
+                    "  Recipes: {} total, {} collision(s), {} material unification group(s)",
+                    r.recipes.total_recipes,
+                    r.recipes.collisions.len(),
+                    r.recipes.unification_groups.len()
+                );
+                println!("  Tags: {}", r.tags.len());
+                println!(
+                    "  Worldgen: {} structure sets ({} duplicate salts), {} placed features",
+                    r.worldgen.structure_sets.len(),
+                    r.worldgen.duplicate_salt_count,
+                    r.worldgen.placed_features.len()
+                );
+                println!("  Loot tables: {}", r.loot_tables.len());
+                println!(
+                    "  RPG: {} gear items ({} outliers), {} overlapping damage families",
+                    r.rpg.gear.len(),
+                    r.rpg.outlier_count,
+                    r.rpg.overlapping_families
+                );
+            }
+            TweakAction::Unify {
+                material,
+                canonical_mod,
+                mode,
+            } => {
+                let p = tweak_unify_material(dir, &material, &canonical_mod, &mode, false, false)?;
+                println!("Wrote unification patch -> {}", p.relative_path);
+            }
+            TweakAction::Worldgen => {
+                let r = scan_tweaker_workbench(dir)?;
+                for s in &r.worldgen.structure_sets {
+                    if s.duplicate_salt || s.crowded_warning {
+                        println!(
+                            "  [{}] {} (salt={:?}, spacing={:?}, sep={:?})",
+                            if s.duplicate_salt { "DUP_SALT" } else { "CROWDED" },
+                            s.id,
+                            s.salt,
+                            s.spacing,
+                            s.separation
+                        );
+                    }
+                }
+            }
+            TweakAction::Loot { item_id } => {
+                let r = scan_tweaker_workbench(dir)?;
+                let needle = item_id.to_ascii_lowercase();
+                for t in &r.loot_tables {
+                    for d in &t.drops {
+                        if d.item.to_ascii_lowercase().contains(&needle) {
+                            println!(
+                                "  {} ({}) -> {} (weight={}, rolls={})",
+                                t.id, t.source, d.item, d.weight, d.rolls
+                            );
+                        }
+                    }
+                }
+            }
+            TweakAction::Rpg => {
+                let r = scan_tweaker_workbench(dir)?;
+                println!(
+                    "RPG Audit: {} gear ({} outliers), {} overlapping damage families",
+                    r.rpg.gear.len(),
+                    r.rpg.outlier_count,
+                    r.rpg.overlapping_families
+                );
+                for f in &r.rpg.damage_families {
+                    if f.overlap_warning {
+                        println!(
+                            "  OVERLAP [{}]: {}",
+                            f.family,
+                            f.damage_type_ids.join(", ")
+                        );
+                    }
                 }
             }
         },

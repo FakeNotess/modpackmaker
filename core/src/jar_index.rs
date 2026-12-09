@@ -307,7 +307,9 @@ pub fn jar_contains_worldgen_or_dimension(jar_path: &Path) -> bool {
     false
 }
 
-fn scan_single_jar(jar_path: &Path, jar_name: &str) -> (String, bool, Vec<(String, String, String, String)>) {
+type JarDataRow = (String, String, String, String);
+
+fn scan_single_jar(jar_path: &Path, jar_name: &str) -> (String, bool, Vec<JarDataRow>) {
     let mut mod_id = jar_name.trim_end_matches(".jar").to_string();
     let mut is_mcreator = false;
     let mut rows = Vec::new();

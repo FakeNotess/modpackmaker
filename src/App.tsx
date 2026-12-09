@@ -638,10 +638,9 @@ function App() {
             {activePage === "tweaker" && (
               <TweakingWorkbenchPage
                 workspace={workspace}
-                javaRuntimes={javaRuntimes}
-                serverJarPath={serverJarPath}
-                onServerJarChange={setServerJarPath}
-                onOpenExternalFile={(rel) => void handleOpenExternalFile(rel)}
+                onOpenExternalFile={(rel, line) =>
+                  void handleOpenExternalFile(rel, line)
+                }
                 onNotify={pushToast}
               />
             )}

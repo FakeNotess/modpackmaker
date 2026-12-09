@@ -293,6 +293,20 @@ export function ModsPage({
   }
 
   async function handleRemoveMod(modId: string) {
+    try {
+      const warnings = await invoke<string[]>("check_mod_removal_warnings_cmd", {
+        path: workspace.path,
+        modId,
+      });
+      if (warnings.length > 0) {
+        const proceed = window.confirm(
+          `Worldgen / Dimension Safety Warning:\n\n${warnings.join("\n")}\n\nProceed with removing ${modId}?`
+        );
+        if (!proceed) return;
+      }
+    } catch {
+      // ignore warning check errors
+    }
     onBusy(`Removing ${modId}…`);
     try {
       await invoke("remove_mod_from_workspace", {

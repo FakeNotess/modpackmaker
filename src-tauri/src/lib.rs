@@ -1,9 +1,4 @@
 use modpack_core::adopt::{adopt_workspace, AdoptOutcome};
-use modpack_core::balance::{
-    run_auto_headless_gear_dump, run_headless_gear_dump, scan_balance_audit,
-    write_damage_type_unification, write_gear_balance_patch, write_kubejs_gear_dumper,
-    BalanceAuditReport, HeadlessDumpResult,
-};
 use modpack_core::bisect::{
     bisect_mods, run_auto_bisect, run_auto_bisect_with_oracle, BisectOracle, BisectResult,
 };
@@ -31,6 +26,7 @@ use modpack_core::forensics::{
 };
 use modpack_core::git_init::{init_modpack_git, is_git_repo};
 use modpack_core::import::{import_modpack_archive, ImportOutcome};
+use modpack_core::jar_index::read_indexed_entry_raw;
 use modpack_core::java::{
     detect_java_installations, download_java_runtime_with_progress, run_auto_smoke_test,
     run_server_smoke_test, JavaInstallation, SmokeTestResult,
@@ -43,6 +39,7 @@ use modpack_core::migrate::{
 };
 use modpack_core::model::{ModLoader, Project, ProjectVersion, Side};
 use modpack_core::modrinth::ModrinthClient;
+use modpack_core::patch_writer::PatchPreview;
 use modpack_core::search::{search_workspace_text, TextMatch};
 use modpack_core::settings::{
     clear_jar_cache, get_storage_breakdown, purge_storage, AppSettings, PurgeResult,
@@ -53,9 +50,16 @@ use modpack_core::snapshot::{
     FileDiffEntry, SnapshotDiff, SnapshotInfo,
 };
 use modpack_core::sync::{
-    add_curseforge_mod, add_modrinth_mod, install_modrinth_asset, prune_orphan_mods, remove_mod,
-    set_mod_meta, set_mod_pin, set_mod_side, sync_mods_dir, toggle_mod, update_all_mods,
-    AddModOutcome, ModUpdateItem,
+    add_curseforge_mod, add_modrinth_mod, check_mod_removal_warnings, install_modrinth_asset,
+    prune_orphan_mods, remove_mod, set_mod_meta, set_mod_pin, set_mod_side, sync_mods_dir,
+    toggle_mod, update_all_mods, AddModOutcome, ModUpdateItem,
+};
+use modpack_core::tweaker::{
+    scan_tweaker_workbench, tweak_ban_item, tweak_copy_raw_as_override,
+    tweak_disable_placed_feature, tweak_modify_loot_table, tweak_override_structure_set,
+    tweak_override_tag, tweak_patch_rpg_gear, tweak_remove_recipe, tweak_replace_recipe_input,
+    tweak_unify_damage_types, tweak_unify_material, RpgGearPatchOpts, StructureSetOverrideOpts,
+    TweakerReport,
 };
 use modpack_core::workspace::{
     list_instance_assets, list_workspace_tree, read_workspace_file, scan_launchers,
@@ -272,6 +276,11 @@ async fn add_mod_cmd(app: AppHandle, opts: AddModOpts) -> Result<AddModOutcome, 
                 format!("Not available on Modrinth ({mr_err}); CurseForge fallback: {cf_err}")
             }),
     }
+}
+
+#[tauri::command]
+fn check_mod_removal_warnings_cmd(path: String, mod_id: String) -> Vec<String> {
+    check_mod_removal_warnings(&PathBuf::from(path), &mod_id)
 }
 
 #[tauri::command]
@@ -1073,69 +1082,181 @@ fn read_log_file_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn scan_balance_audit_cmd(path: String) -> Result<BalanceAuditReport, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_balance_audit(&PathBuf::from(&path)))
-        .await
-        .map_err(|e| e.to_string())
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TweakerAction {
+    RemoveRecipe {
+        recipe_id: String,
+    },
+    ReplaceInput {
+        from_item: String,
+        to_item: String,
+    },
+    UnifyMaterial {
+        material: String,
+        canonical_mod: String,
+        target_mode: String,
+    },
+    BanItem {
+        item_id: String,
+    },
+    OverrideTag {
+        category: String,
+        tag_id: String,
+        values: Vec<String>,
+        replace: bool,
+    },
+    OverrideStructureSet {
+        source: String,
+        rel_path: String,
+        is_override: bool,
+        new_salt: Option<i64>,
+        new_spacing: Option<i64>,
+        new_separation: Option<i64>,
+    },
+    DisablePlacedFeature {
+        feature_id: String,
+    },
+    ModifyLoot {
+        table_id: String,
+        item_id: String,
+        action: String,
+        weight_multiplier: Option<f64>,
+    },
+    PatchRpgGear {
+        item_id: String,
+        attack_damage: Option<f64>,
+        attack_speed: Option<f64>,
+        armor: Option<f64>,
+        toughness: Option<f64>,
+        durability: Option<u32>,
+    },
+    UnifyDamageTypes {
+        family: String,
+        damage_type_ids: Vec<String>,
+        include_kubejs_hook: bool,
+    },
+    CopyRawOverride {
+        source: String,
+        rel_path: String,
+        is_override: bool,
+    },
 }
 
 #[tauri::command]
-async fn run_auto_headless_gear_dump_cmd(
-    app: AppHandle,
-    path: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<HeadlessDumpResult, String> {
-    emit_runtime_progress(&app, 15, "Provisioning JRE, server & KubeJS for headless audit...", true);
-    let res = run_auto_headless_gear_dump(
-        &PathBuf::from(path),
-        java_bin.as_deref(),
-        timeout_secs.unwrap_or(240),
-    )
-    .await;
-    emit_runtime_progress(&app, 100, "", false);
-    res.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn run_headless_gear_dump_cmd(
-    path: String,
-    server_jar: String,
-    java_bin: Option<String>,
-    timeout_secs: Option<u64>,
-) -> Result<HeadlessDumpResult, String> {
+async fn tweaker_scan_cmd(path: String) -> Result<TweakerReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_headless_gear_dump(
-            &PathBuf::from(path),
-            &PathBuf::from(server_jar),
-            java_bin.as_deref(),
-            timeout_secs.unwrap_or(180),
-        )
-        .map_err(|e| e.to_string())
+        scan_tweaker_workbench(&PathBuf::from(path)).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn write_kubejs_gear_dumper_cmd(path: String) -> Result<String, String> {
-    write_kubejs_gear_dumper(&PathBuf::from(&path)).map_err(|e| e.to_string())
+fn tweaker_read_raw_cmd(
+    path: String,
+    source: String,
+    rel_path: String,
+    is_override: bool,
+) -> Result<String, String> {
+    read_indexed_entry_raw(&PathBuf::from(path), &source, &rel_path, is_override)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn write_damage_type_unification_cmd(
+fn tweaker_apply_cmd(
     path: String,
-    family: String,
-    damage_type_ids: Vec<String>,
-    include_kubejs_hook: bool,
-) -> Result<Vec<String>, String> {
-    write_damage_type_unification(
-        &PathBuf::from(&path),
-        &family,
-        &damage_type_ids,
-        include_kubejs_hook,
-    )
+    action: TweakerAction,
+    dry_run: bool,
+    skip_snapshot: Option<bool>,
+) -> Result<Vec<PatchPreview>, String> {
+    let dir = PathBuf::from(&path);
+    let skip = skip_snapshot.unwrap_or(false);
+    match action {
+        TweakerAction::RemoveRecipe { recipe_id } => {
+            tweak_remove_recipe(&dir, &recipe_id, dry_run, skip).map(|p| vec![p])
+        }
+        TweakerAction::ReplaceInput { from_item, to_item } => {
+            tweak_replace_recipe_input(&dir, &from_item, &to_item, dry_run, skip).map(|p| vec![p])
+        }
+        TweakerAction::UnifyMaterial {
+            material,
+            canonical_mod,
+            target_mode,
+        } => tweak_unify_material(&dir, &material, &canonical_mod, &target_mode, dry_run, skip)
+            .map(|p| vec![p]),
+        TweakerAction::BanItem { item_id } => tweak_ban_item(&dir, &item_id, dry_run, skip),
+        TweakerAction::OverrideTag {
+            category,
+            tag_id,
+            values,
+            replace,
+        } => tweak_override_tag(&dir, &category, &tag_id, &values, replace, dry_run, skip)
+            .map(|p| vec![p]),
+        TweakerAction::OverrideStructureSet {
+            source,
+            rel_path,
+            is_override,
+            new_salt,
+            new_spacing,
+            new_separation,
+        } => tweak_override_structure_set(
+            &dir,
+            &StructureSetOverrideOpts {
+                source,
+                rel_path,
+                is_override,
+                new_salt,
+                new_spacing,
+                new_separation,
+                dry_run,
+                skip_snapshot: skip,
+            },
+        )
+        .map(|p| vec![p]),
+        TweakerAction::DisablePlacedFeature { feature_id } => {
+            tweak_disable_placed_feature(&dir, &feature_id, dry_run, skip).map(|p| vec![p])
+        }
+        TweakerAction::ModifyLoot {
+            table_id,
+            item_id,
+            action,
+            weight_multiplier,
+        } => tweak_modify_loot_table(&dir, &table_id, &item_id, &action, weight_multiplier, dry_run, skip)
+            .map(|p| vec![p]),
+        TweakerAction::PatchRpgGear {
+            item_id,
+            attack_damage,
+            attack_speed,
+            armor,
+            toughness,
+            durability,
+        } => tweak_patch_rpg_gear(
+            &dir,
+            &RpgGearPatchOpts {
+                item_id,
+                attack_damage,
+                attack_speed,
+                armor,
+                toughness,
+                durability,
+                dry_run,
+                skip_snapshot: skip,
+            },
+        )
+        .map(|p| vec![p]),
+        TweakerAction::UnifyDamageTypes {
+            family,
+            damage_type_ids,
+            include_kubejs_hook,
+        } => tweak_unify_damage_types(&dir, &family, &damage_type_ids, include_kubejs_hook, dry_run, skip),
+        TweakerAction::CopyRawOverride {
+            source,
+            rel_path,
+            is_override,
+        } => tweak_copy_raw_as_override(&dir, &source, &rel_path, is_override, dry_run, skip)
+            .map(|p| vec![p]),
+    }
     .map_err(|e| e.to_string())
 }
 
@@ -1177,28 +1298,6 @@ async fn forensics_parse_text_cmd(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn write_gear_balance_patch_cmd(
-    path: String,
-    item_id: String,
-    attack_damage: Option<f64>,
-    attack_speed: Option<f64>,
-    armor: Option<f64>,
-    toughness: Option<f64>,
-    durability: Option<u32>,
-) -> Result<String, String> {
-    write_gear_balance_patch(
-        &PathBuf::from(&path),
-        &item_id,
-        attack_damage,
-        attack_speed,
-        armor,
-        toughness,
-        durability,
-    )
-    .map_err(|e| e.to_string())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1215,6 +1314,7 @@ pub fn run() {
             init_workspace,
             adopt_workspace_cmd,
             add_mod_cmd,
+            check_mod_removal_warnings_cmd,
             remove_mod_from_workspace,
             toggle_mod_in_workspace,
             set_mod_pin_cmd,
@@ -1249,12 +1349,9 @@ pub fn run() {
             generate_changelog_cmd,
             set_mod_meta_cmd,
             git_init_cmd,
-            scan_balance_audit_cmd,
-            run_auto_headless_gear_dump_cmd,
-            run_headless_gear_dump_cmd,
-            write_kubejs_gear_dumper_cmd,
-            write_damage_type_unification_cmd,
-            write_gear_balance_patch_cmd,
+            tweaker_scan_cmd,
+            tweaker_read_raw_cmd,
+            tweaker_apply_cmd,
             run_diagnostic_suites_cmd,
             forensics_parse_log_cmd,
             forensics_parse_text_cmd,

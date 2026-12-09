@@ -1,5 +1,4 @@
 pub mod adopt;
-pub mod balance;
 pub mod bisect;
 pub mod cache_db;
 pub mod config_editor;
@@ -25,6 +24,7 @@ pub mod server_runner;
 pub mod settings;
 pub mod snapshot;
 pub mod sync;
+pub mod tweaker;
 pub mod workspace;
 
 use serde::{Deserialize, Serialize};
