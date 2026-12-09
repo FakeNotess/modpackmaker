@@ -166,18 +166,14 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
       );
     }
     try {
-      const res = useCustomJar
-        ? await invoke<SmokeTestResult>("run_smoke_test_cmd", {
-            path: workspacePath,
-            serverJar: serverJarPath.trim(),
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          })
-        : await invoke<SmokeTestResult>("run_auto_smoke_test_cmd", {
-            path: workspacePath,
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          });
+      const res = await invoke<SmokeTestResult>("run_smoke_test_cmd", {
+        opts: {
+          path: workspacePath,
+          server_jar: useCustomJar ? serverJarPath.trim() : null,
+          java_bin: selectedJava.trim() || null,
+          timeout_secs: timeoutSecs,
+        },
+      });
       setSmokeResult(res);
       onNotify(
         res.passed ? "success" : "error",
@@ -216,19 +212,15 @@ export const TestingAutomationPanel = memo(function TestingAutomationPanel({
               ? { kind: "missing_id", target_id: bisectTargetId.trim() }
               : { kind: "crash" };
 
-      const res = useCustomJar
-        ? await invoke<BisectResult>("run_bisect_cmd", {
-            path: workspacePath,
-            serverJar: serverJarPath.trim(),
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          })
-        : await invoke<BisectResult>("run_auto_bisect_oracle_cmd", {
-            path: workspacePath,
-            oracle: oraclePayload,
-            javaBin: selectedJava.trim() || null,
-            timeoutSecs,
-          });
+      const res = await invoke<BisectResult>("run_bisect_cmd", {
+        opts: {
+          path: workspacePath,
+          server_jar: useCustomJar ? serverJarPath.trim() : null,
+          oracle: useCustomJar ? null : oraclePayload,
+          java_bin: selectedJava.trim() || null,
+          timeout_secs: timeoutSecs,
+        },
+      });
       setBisectResult(res);
       onNotify(
         res.culprit ? "info" : "success",
